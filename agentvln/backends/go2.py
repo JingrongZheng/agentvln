@@ -1,0 +1,273 @@
+"""Loopback adapter for Go2-SkyDive go2-v4. Read-only unless explicitly enabled."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import math
+import struct
+import time
+
+import httpx
+import numpy as np
+from PIL import Image
+from websockets.asyncio.client import connect
+
+from ..contracts import Observation, Picture, Result, encode
+from .graphics import costmap
+
+
+def decode_rgbd(data):
+    offset = 4 + struct.unpack_from("<I", data)[0]
+    meta = json.loads(data[4:offset])
+    k = meta["intrinsics"]
+    end = offset + meta["jpeg_bytes"]
+    if (
+        meta["depth"] != "float32-le-m"
+        or (k["width"], k["height"]) != (640, 480)
+        or len(data) - end != 4 * 640 * 480
+        or not (k["fx"] > 0 and k["fy"] > 0)
+        or not all(math.isfinite(k[v]) for v in ("fx", "fy", "cx", "cy"))
+    ):
+        raise ValueError("Invalid D435 calibration or depth")
+    jpeg = data[offset:end]
+    with Image.open(io.BytesIO(jpeg)) as image:
+        if image.size != (640, 480) or image.format != "JPEG":
+            raise ValueError("Misaligned RGB-D")
+        image.verify()
+    return jpeg, np.frombuffer(data, dtype="<f4", offset=end).reshape(480, 640), k
+
+
+def measure(depth, k, height, u, v, rx=2, ry=2):
+    """Port of providers.js measureBox. Choose one real sample near the patch median."""
+    x0, y0 = max(0, math.ceil(u - rx)), max(0, math.ceil(v - ry))
+    patch = depth[y0 : math.floor(v + ry) + 1, x0 : math.floor(u + rx) + 1]
+    j, i = np.nonzero((patch > 0) & np.isfinite(patch))
+    if len(i) < 5:
+        return None
+    z = patch[j, i].astype(float)
+    median = np.sort(z)[len(z) // 2]
+    i, j = i + x0, j + y0
+    best = np.argmin(((i - u) / rx) ** 2 + ((j - v) / ry) ** 2 + ((z - median) / 0.05) ** 2)
+    x, y, d = int(i[best]), int(j[best]), float(z[best])
+    right, down = (x - k["cx"]) * d / k["fx"], (y - k["cy"]) * d / k["fy"]
+    pitch = math.radians(-10.4)
+    c, s = math.cos(pitch), math.sin(pitch)
+    return dict(
+        forward=0.30 + s * down + c * d,
+        left=-right,
+        height=height + 0.098 - c * down + s * d,
+        optical_z_m=d,
+        pixel=[x, y],
+    )
+
+
+def sample(depth, k, height, args, ground):
+    if "u" in args:
+        point = measure(depth, k, height, args["u"] * 639, args["v"] * 479)
+        return point if point and (not ground or abs(point["height"]) <= 0.05) else None
+    x, y = args["u0"] * 639, args["v0"] * 479
+    w, h = args["u1"] * 639 - x, args["v1"] * 479 - y
+    fractions = (0.15, 0.325, 0.5, 0.675, 0.85)
+    for _, a, b in sorted(
+        ((a - 0.5) ** 2 + (b - 0.5) ** 2, a, b) for a in fractions for b in fractions
+    ):
+        if a == b == 0.5:
+            rx, ry = [min(30, max(2, int(span / 4 + 0.5))) for span in (w, h)]
+        else:
+            rx, ry = [min(12, int(span * 0.14 + 0.5)) for span in (w, h)]
+            if min(rx, ry) < 2:
+                continue
+        point = measure(depth, k, height, x + w * a, y + h * b, rx, ry)
+        if point and abs(point["height"]) <= 0.05:
+            return point
+    return None
+
+
+class Trial:
+    """Single owner socket. Never reconnect, resume or re-arm after loss of authority."""
+
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.state = {}
+        self.pump = self.ws = None
+        self.last = 0.0
+
+    async def _exchange(self, command, **fields):
+        packet = dict(cmd=command, seq=self.state.get("seq"), profile="go2-v4", **fields)
+        await self.ws.send(encode(packet))
+        state = json.loads(await asyncio.wait_for(self.ws.recv(), 0.18))
+        self.state = state
+        self.last = time.monotonic()
+        if not (
+            state.get("profile") == "go2-v4"
+            and state.get("live") is True
+            and state.get("standing") is True
+            and state.get("brake") is True
+            and state.get("takeover") is False
+            and state.get("nav_enabled") is True
+            and not state["fault"]
+            and state["paused"] is False
+            and state["seq"]
+            and (state["owned"] if self.pump or command == "arm" else not state["busy"])
+        ):
+            raise RuntimeError(
+                "Go2 control unavailable: " + str(state.get("fault") or state.get("reason"))
+            )
+        return state
+
+    async def start(self):
+        self.ws = await connect(
+            "ws://127.0.0.1:4177/trial",
+            origin="http://127.0.0.1:4176",
+            proxy=None,
+            open_timeout=2,
+            close_timeout=0.3,
+        )
+        try:
+            await self._exchange("ping")
+            await self._exchange("arm")
+            self.pump = asyncio.create_task(self._heartbeat())
+        except BaseException:
+            await self.close()
+            raise
+
+    async def _heartbeat(self):
+        try:
+            while True:
+                await asyncio.sleep(0.09)
+                await self.send("ping")
+        except Exception:
+            await self.ws.close()
+            raise
+
+    async def send(self, command, *, expected_seq=None, **fields):
+        async with self.lock:
+            if self.pump.done():
+                self.pump.result()
+                raise RuntimeError("Go2 heartbeat stopped")
+            if expected_seq is not None and self.state["seq"] != expected_seq:
+                raise RuntimeError("Lease changed before command dispatch")
+            if time.monotonic() - self.last > 0.27:
+                raise RuntimeError("Expired Go2 session")
+            try:
+                return await self._exchange(command, **fields)
+            except BaseException:
+                await self.ws.close()
+                raise
+
+    async def close(self):
+        if self.pump:
+            self.pump.cancel()
+            await asyncio.gather(self.pump, return_exceptions=True)
+        if self.ws:
+            # trial.py finally locks only this connection's lease. A global 'stop'
+            # could interrupt another owner after a manual takeover.
+            await self.ws.close()
+
+
+class Go2:
+    def __init__(self, live=False):
+        self.mode = "live" if live else "read-only"
+        self.trial = Trial() if live else None
+        self.steps = self.serial = 0
+        self.capabilities = {"map", "pixel_depth"}
+        if live:
+            self.capabilities.update(("goto_pixel", "goto_region", "step"))
+
+    async def __aenter__(self):
+        self.http = httpx.AsyncClient(base_url="http://127.0.0.1:4176", trust_env=False, timeout=1)
+        return self
+
+    async def __aexit__(self, *exc):
+        if self.trial:
+            await self.trial.close()
+        await self.http.aclose()
+
+    async def observe(self, four=False):
+        rgb, bev = await asyncio.gather(self.http.get("/rgbd"), self.http.get("/data"))
+        stamp = float(rgb.raise_for_status().headers["X-Frame"])
+        jpeg, self.depth, self.k = decode_rgbd(rgb.content)
+        d = self.bev = bev.raise_for_status().json()
+        if not (
+            all(math.isfinite(d[v]) for v in ("x", "y", "yaw", "stamp", "height"))
+            and d["height"] > 0
+            and abs(d["skew"]) <= 100
+            and len(d["grid"]) == 3600
+            and set(d["grid"]) <= {0, 128, 254, 255}
+            and len(d["center"]) == 2
+            and all(30 <= v < 31 for v in d["center"])
+            and 0 <= time.monotonic() - stamp <= 0.6
+        ):
+            raise ValueError("Invalid or stale Go2 sensor data. Run on the bridge host.")
+        motion = {"mode": "read-only"}
+        if self.trial:
+            if not self.trial.ws:
+                await self.trial.start()
+            state = await self.trial.send("ping")
+            motion = {key: state[key] for key in ("reason", "action", "goal", "resting")}
+            self.seq = state["seq"]
+        self.serial += 1
+        self.obs = Observation(
+            f"go2-{self.serial}",
+            stamp,
+            {k: d[k] for k in ("x", "y", "yaw")},
+            motion,
+            (Picture("front", jpeg),),
+            dict(intrinsics=self.k, height=d["height"], map_stamp=d["stamp"], skew_ms=d["skew"]),
+        )
+        return self.obs
+
+    async def execute(self, call, obs):
+        if obs is not self.obs:
+            return Result.rejected("Obsolete observation")
+        d = self.bev
+        if call.name == "map":
+            grid = np.asarray(d["grid"]).reshape(60, 60)[::-1]
+            center = (d["center"][0], 60 - d["center"][1])
+            return Result(dict(status="ok", source=obs.id), (costmap(grid, center, d["yaw"]),))
+        if call.name != "step":
+            p = sample(self.depth, self.k, d["height"], call.args, call.name != "pixel_depth")
+            if not p:
+                return Result.rejected("Insufficient valid depth or no floor")
+            if call.name == "pixel_depth":
+                return Result(dict(status="ok", frame="body forward/left/height, metres", **p))
+            if p["forward"] <= 0 or not 0.35 <= math.hypot(p["forward"], p["left"]) <= 2.8:
+                return Result.rejected("Choose floor 0.35 to 2.8 m ahead")
+            cmd = "nav"
+            fields = dict(
+                frame=obs.timestamp, forward=p["forward"], left=p["left"], height=p["height"]
+            )
+        else:
+            cmd = {"forward": "forward", "left": "ccw", "right": "cw"}[call.args["action"]]
+            fields = {}
+        if not self.trial:
+            return Result.rejected("Read only")
+        gate = await self.trial.send("ping")
+        if not 0 <= time.monotonic() - obs.timestamp <= (1.5 if cmd == "nav" else 0.6):
+            return Result.rejected("Frame expired")
+        if (
+            gate["seq"] != self.seq
+            or gate["resting"]
+            or gate["action"] not in (None, "nav")
+            or (cmd != "nav" and (gate["action"] or cmd not in gate["clear"]))
+        ):
+            return Result.rejected("Control state changed or direction blocked")
+        ack = await self.trial.send(cmd, expected_seq=self.seq, **fields)
+        if (
+            ack["seq"] == self.seq
+            or ack["action"] != cmd
+            or (cmd == "nav" and ack["reason"] != "导航中")
+        ):
+            return Result.rejected(ack["reason"])
+        self.steps += 1
+        return Result(
+            dict(status="accepted", goal_xy=ack.get("goal"), replaced=bool(gate["action"]))
+        )
+
+    async def halt(self):
+        if self.trial and self.trial.pump:
+            gate = await self.trial.send("halt")
+            if gate["action"]:
+                raise RuntimeError("Go2 halt not acknowledged")

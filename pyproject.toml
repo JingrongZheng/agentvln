@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentvln"
+version = "0.1.0"
+description = "Native visual navigation agent for Go2-SkyDive and Habitat-Sim"
+requires-python = ">=3.10"
+dependencies = ["httpx>=0.25", "jsonschema>=4.18", "numpy>=1.23", "Pillow>=9.2", "websockets>=15"]
+
+[project.scripts]
+agentvln = "agentvln.cli:main"
+
+[tool.setuptools]
+packages = ["agentvln", "agentvln.backends"]
+
+[tool.setuptools.package-data]
+agentvln = ["splits/*.csv", "backends/*.js", "vendor/go2/LICENSE", "vendor/go2/*/*.js"]
+
+[project.optional-dependencies]
+interop = ["aiohttp>=3.9"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "ASYNC"]
