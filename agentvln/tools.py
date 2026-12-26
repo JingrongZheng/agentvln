@@ -78,17 +78,21 @@ DEFINITIONS = {
 
 
 class Tools:
-    def __init__(self, env: Backend, disabled=()):
+    def __init__(self, env: Backend, disabled=(), *, wait_tool=None):
         self.env = env
         self.names = sorted((env.capabilities | {"wait", "stop"}) - set(disabled))
         if "stop" not in self.names:
             raise ValueError("stop is required")
-        self.schemas = [DEFINITIONS[n] for n in self.names]
+        self.handlers = {}
+        definitions = DEFINITIONS.copy()
+        if wait_tool is not None and "wait" in self.names:
+            definitions["wait"] = wait_tool.schema
+            self.handlers["wait"] = wait_tool
+        self.schemas = [definitions[n] for n in self.names]
         self.validators = {
-            n: Draft202012Validator(DEFINITIONS[n]["function"]["parameters"]) for n in self.names
+            n: Draft202012Validator(definitions[n]["function"]["parameters"]) for n in self.names
         }
 
-        self.handlers = {}
         self.disabled = set(disabled)
 
     def register(self, schema, handler):
@@ -118,6 +122,9 @@ class Tools:
             return Result.rejected("View unavailable in this observation")
         if name in self.handlers:
             return await self.handlers[name](call, obs)
+        if name == "stop" and name in self.env.capabilities:
+            # Some benchmarks require an explicit terminal action, distinct from halt.
+            return await self.env.execute(call, obs)
         if name == "goto_region" and not (args["u0"] < args["u1"] and args["v0"] < args["v1"]):
             return Result.rejected("Invalid rectangle")
         if name in {"stop", "wait"}:
