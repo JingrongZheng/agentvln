@@ -104,7 +104,8 @@ class Habitat:
                 spec = hs.CameraSensorSpec()
                 spec.uuid, spec.sensor_type = view + kind, sensor
                 spec.resolution = [SIZE, SIZE]
-                spec.position, spec.orientation = [0, HEIGHT, 0], [0, angle, 0]
+                spec.position = np.array([0.0, HEIGHT, 0.0], dtype=np.float32)
+                spec.orientation = np.array([0.0, angle, 0.0], dtype=np.float32)
                 spec.hfov = 90
                 sensors.append(spec)
         agent.sensor_specifications = sensors
