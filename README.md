@@ -144,4 +144,4 @@ tools = Tools(go2)
 register_help(tools, reply_text)  # await reply_text(message) 回复当前飞书会话
 ```
 
-求助时先停车，回执只表示已请求协助。继续通行前需观察环境。未启用 TTS。可选 SCAN 生成局部路径，保留 MPPI 跟踪和桥端仲裁。
+求助时先停车，回执只表示已请求协助。继续通行前需观察环境。未启用 TTS。选择 SCAN 时由其规划并闭环跟踪，桥端保留仲裁，完全跳过 MPPI。

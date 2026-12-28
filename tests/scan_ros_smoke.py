@@ -2,13 +2,15 @@
 
 import argparse
 import os
+import time
 
 import numpy as np
 import rclpy
 from nav_msgs.msg import Odometry
+from scan_planner_msgs.msg import TrackedCommand
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py.point_cloud2 import create_cloud_xyz32
-from std_msgs.msg import Header
+from std_msgs.msg import Bool, Header
 
 from agentvln.scan import NS, reference
 from agentvln.scan_ros import probe
@@ -48,7 +50,32 @@ def main():
 
         node.create_timer(0.05, publish)
         goal = [1.65, 0.0, floor + direction * 0.36]
+        commands = []
+        frozen = []
+        node.create_subscription(Bool, NS + "planning/go2_execution_frozen", frozen.append, 5)
+        node.create_subscription(TrackedCommand, NS + "tracked_command", commands.append, 1)
         xyz = probe(node, [goal])
+        deadline = time.monotonic() + 2
+        while not any(
+            c.request_stamp.sec
+            and (
+                0 < c.velocity.linear.x <= 0.30
+                or (
+                    direction
+                    and frozen
+                    and frozen[-1].data
+                    and c.velocity.linear.x == 0
+                    and 0 < abs(c.velocity.angular.z) <= 0.50
+                )
+            )
+            for c in commands
+        ):
+            if time.monotonic() > deadline:
+                raise AssertionError("No forward or frozen-turn SCAN command")
+            rclpy.spin_once(node, timeout_sec=0.05)
+        print(
+            "Controller vx", commands[-1].velocity.linear.x, "yaw", commands[-1].velocity.angular.z
+        )
         print("Matched SCAN trajectory", case, xyz[0], "->", xyz[-1])
         np.testing.assert_allclose(xyz[0], [0, 0, base], atol=0.05)
         np.testing.assert_allclose(xyz[-1], [goal[0], 0, goal[2] + 0.30], atol=0.10)

@@ -126,7 +126,7 @@ class ScanMixin:
 
     def attach(self, node, guard):
         from nav_msgs.msg import Path
-        from scan_planner_msgs.msg import Bspline
+        from scan_planner_msgs.msg import Bspline, TrackedCommand
         from std_msgs.msg import Header
 
         if not hasattr(Bspline(), "request_stamp"):
@@ -146,6 +146,17 @@ class ScanMixin:
                 with guard:
                     self.sensor_t = time.monotonic() - age / 1e9
 
+        self.command = None
+
+        def on_command(msg):
+            with guard:
+                if (
+                    nanos(msg.request_stamp) == self.route.token
+                    and nanos(msg.start_time) == self.route.last_start
+                ):
+                    self.command = msg
+
+        node.create_subscription(TrackedCommand, NS + "tracked_command", on_command, 1)
         node.create_subscription(Bspline, NS + "planning/bspline", on_plan, 5)
         node.create_subscription(Header, NS + "cloud_ready", on_sensor, 1)
 
@@ -166,6 +177,7 @@ class ScanMixin:
         error = super().submit(packet, now)
         if error:
             return error
+        self.command = None
         self.route.begin(token, now)
         self.scan_z = float(self.d["height"])
         self.path = None
@@ -187,22 +199,43 @@ class ScanMixin:
             return None, "SCAN sensor or planner unavailable"
         if self.route.failure:
             return None, self.route.failure
-        if math.dist(self.pose[:2], self.goal) <= 0.12:
-            return super().step(now, clear)
+        return super().step(now, clear)
+
+    def scan_command(self, now, clear):
         try:
-            self.path = self.route.path(now, self.pose, self.scan_z)
+            path = self.route.path(now, self.pose, self.scan_z)
         except ValueError as exc:
             return None, str(exc)
-        if self.path is None:
+        if path is None:
             return (0.0, 0.0, 0.0), "SCAN planning"
-        return super().step(now, clear)
+        cmd = self.command
+        ros_now = self.node.get_clock().now().nanoseconds
+        if self.node.count_publishers(NS + "tracked_command") != 1:
+            return None, "SCAN controller unavailable"
+        if cmd is None or nanos(cmd.start_time) != self.route.last_start:
+            if 0 <= ros_now - self.route.last_start < 150_000_000:
+                return (0.0, 0.0, 0.0), "SCAN tracking pending"
+            return None, "SCAN controller timeout"
+        if not 0 <= ros_now - nanos(cmd.stamp) < 100_000_000:
+            return None, "SCAN command expired"
+        v = cmd.velocity
+        x, y, w = v.linear.x, v.linear.y, v.angular.z
+        if x == y == w == 0:
+            return (0.0, 0.0, 0.0), "SCAN stationary"
+        return self.checked_velocity(x, y, w, clear, math.dist(self.pose[:2], self.goal))
 
 
 def ScanNavigator():
-    # The bridge supplies its own navigation module and MPPI configuration.
     from navigation import Navigator
 
     class ScanBridge(ScanMixin, Navigator):
         pass
 
-    return ScanBridge()
+    # SCAN consumes odometry directly. Keep the bridge's pose history and validation.
+    class PoseHistory:
+        ready = False
+
+        def update(self, pose, stamp):
+            self.ready = True
+
+    return ScanBridge(factory=lambda: None, estimator=PoseHistory())

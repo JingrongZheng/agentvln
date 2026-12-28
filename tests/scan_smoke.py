@@ -7,26 +7,19 @@ from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
 
-import numpy as np
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from agentvln.backends.go2 import Trial, connect
-from agentvln.scan import ScanMixin
+from agentvln.scan import ScanNavigator
 from tests.test_scan import curve, stamp
 
 
 async def check(checkout):
     sys.path.insert(0, str(checkout / "robot_bridge"))
-    from navigation import Navigator
     from trial import Bridge
 
-    class ScanTestNav(ScanMixin, Navigator):
-        pass
-
-    tracker = Mock()
-    tracker.compute.return_value = dict(phase="mppi_move", vx=0.1, vy=0.0, wz=0.0)
-    nav = ScanTestNav(factory=lambda: tracker, estimator=Obj(ready=True, update=lambda *_: (0, 0)))
+    nav = ScanNavigator()
     bridge = Bridge(True, nav)
     bridge.level = bridge.idle = bridge.standing = True
     bridge.clear = ["forward"]
@@ -43,7 +36,7 @@ async def check(checkout):
         return Obj(pose=Obj(position=Obj(), orientation=Obj()))
 
     modules = {
-        "scan_planner_msgs.msg": Obj(Bspline=curve),
+        "scan_planner_msgs.msg": Obj(Bspline=curve, TrackedCommand=Obj),
         "geometry_msgs.msg": Obj(PoseStamped=pose),
         "nav_msgs.msg": Obj(Path=lambda: Obj(poses=[], header=Obj())),
         "std_msgs.msg": Obj(Header=Obj),
@@ -57,7 +50,7 @@ async def check(checkout):
 
         with patch.dict(sys.modules, modules), patch("agentvln.backends.go2.connect", local):
             nav.attach(node, bridge.guard)
-            receive, ready = [c.args[2] for c in node.create_subscription.call_args_list]
+            command, receive, ready = [c.args[2] for c in node.create_subscription.call_args_list]
             now = time.monotonic()
             bridge.state = bridge.camera = bridge.grid = bridge.worker = bridge.services = now
             nav.observe(
@@ -82,10 +75,20 @@ async def check(checkout):
                 target = pub.publish.call_args.args[0].poses[-1].pose.position
                 assert (target.x, target.y, target.z) == (1.0, 0.0, 0.0)
                 assert nav.step(now + 0.01, bridge.clear)[0] == (0.0, 0.0, 0.0)
-                tracker.compute.assert_not_called()
+                assert nav.tracker is None
                 receive(curve())
+                cmd = Obj(
+                    request_stamp=stamp(999),
+                    start_time=stamp(1100),
+                    stamp=stamp(1190),
+                    velocity=Obj(linear=Obj(x=0.1, y=0.0), angular=Obj(z=0.0)),
+                )
+                command(cmd)
+                assert nav.step(now + 0.03, bridge.clear)[0] == (0, 0, 0)
+                cmd.request_stamp = stamp(1000)
+                command(cmd)
                 assert nav.step(now + 0.04, bridge.clear)[0] == (0.1, 0.0, 0.0)
-                assert np.max(tracker.compute.call_args.args[0][:, 1]) > 0.13
+
                 assert nav.step(now + 0.05, [])[0] is None
                 msg = curve()
                 msg.emergency = True
@@ -94,7 +97,7 @@ async def check(checkout):
                 assert (await client.send("halt"))["action"] is None
             finally:
                 await client.close()
-    print("SCAN bridge contract OK (synthetic ROS and tracker)")
+    print("SCAN bridge contract OK (synthetic ROS commands)")
 
 
 if __name__ == "__main__":

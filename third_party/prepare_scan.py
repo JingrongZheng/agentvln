@@ -5,6 +5,18 @@ import hashlib
 from pathlib import Path
 
 HASHES = {
+    "robot_bridge/navigation.py": (
+        "97c2e48a5e62a16d1afc2f95a117a381e84e1e1ea36cc81129648978c82432c6",
+        "d080c6b8b8882dd9a72ad0cad6adce6bbb7e613818fecc48868cda9012fae0c0",
+    ),
+    "src/planner/plan_manage/src/closed_loop_controller.cpp": (
+        "1bc1124a643b912ca8a56a66c3e7fe63088cd21fb9ec7f7ef82eb393fe0d0dd0",
+        "cecd4a3b7f5bd3c7746c6b1f6ce710594b82a1e2b9b8897d1ab094c32a2a6d13",
+    ),
+    "src/planner/scan_planner_msgs/CMakeLists.txt": (
+        "fde831fa5746fcf8121eec9f960617f5bc8433bdea06cb9683643a1835c10863",
+        "8b9ebf96c1a7ba5c94dbf632c1ff53ed821175de5c21cc40256c702a4cba9a69",
+    ),
     "src/planner/scan_planner_msgs/msg/Bspline.msg": (
         "60040920d4c09184baa540fad8babbec6b3e4e81c7d80522d4bedd048e162fbc",
         "c068a04828504b8e9e070249b4749ec227ac627304414cb0935d4de734648270",
@@ -40,6 +52,16 @@ def apply(scan, go2, check):
         if hashlib.sha256(source).hexdigest() != HASHES[name][1]:
             raise SystemExit(f"Invalid patch output: {path}")
         files[path] = source
+    msg = scan / "src/planner/scan_planner_msgs/msg/TrackedCommand.msg"
+    schema = b"""builtin_interfaces/Time stamp
+builtin_interfaces/Time request_stamp
+builtin_interfaces/Time start_time
+geometry_msgs/Twist velocity
+"""
+    if msg.exists() and msg.read_bytes() != schema:
+        raise SystemExit(f"Unexpected message: {msg}")
+    if not msg.exists():
+        files[msg] = schema
     for path, source in files.items():
         print("Would update" if check else "Updating", path)
         if not check:
@@ -47,6 +69,33 @@ def apply(scan, go2, check):
 
 
 SCAN = {
+    "src/planner/plan_manage/src/closed_loop_controller.cpp": [
+        (
+            "#include <scan_planner_msgs/msg/bspline.hpp>",
+            "#include <scan_planner_msgs/msg/bspline.hpp>\n#include <scan_planner_msgs/msg/tracked_command.hpp>",
+        ),
+        (
+            'cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 20);',
+            'cmd_vel_pub_ = create_publisher<scan_planner_msgs::msg::TrackedCommand>("tracked_command", 1);',
+        ),
+        (
+            "  void publishStop(",
+            "  scan_planner_msgs::msg::TrackedCommand tracked_;\n  void sendCommand(const geometry_msgs::msg::Twist &cmd)\n  {\n    tracked_.stamp = now();\n    tracked_.velocity = cmd;\n    cmd_vel_pub_->publish(tracked_);\n  }\n\n  void publishStop(",
+        ),
+        ("cmd_vel_pub_->publish(cmd);", "sendCommand(cmd);"),
+        ("cmd_vel_pub_->publish(command);", "sendCommand(command);"),
+        (
+            "rclcpp::Publisher<geometry_msgs::msg::Twist>",
+            "rclcpp::Publisher<scan_planner_msgs::msg::TrackedCommand>",
+        ),
+        (
+            "    if (msg->pos_pts.empty()",
+            "    tracked_.request_stamp = msg->request_stamp;\n    tracked_.start_time = msg->start_time;\n    receive_traj_ = false;\n    if (msg->emergency) return;\n    if (msg->pos_pts.empty()",
+        ),
+    ],
+    "src/planner/scan_planner_msgs/CMakeLists.txt": [
+        ('"msg/DataDisp.msg"', '"msg/DataDisp.msg"\n  "msg/TrackedCommand.msg"')
+    ],
     "src/planner/scan_planner_msgs/msg/Bspline.msg": [
         ("int32 order", "builtin_interfaces/Time request_stamp\nbool emergency\nint32 order")
     ],
@@ -75,6 +124,17 @@ SCAN = {
     ],
 }
 GO2 = {
+    "robot_bridge/navigation.py": [
+        (
+            "        if self.turning:\n            error =",
+            "        if hasattr(self, 'scan_command'):\n            return self.scan_command(now, clear)\n        if self.turning:\n            error =",
+        ),
+        (
+            "        if not (0 <= x <= .30001",
+            "        return self.checked_velocity(x,y,w,clear,dist)\n\n    def checked_velocity(self,x,y,w,clear,dist):\n        if not (0 <= x <= .30001",
+        ),
+        ("return None, 'MPPI 输出异常'", "return None, '速度输出异常'"),
+    ],
     "robot_bridge/trial.py": [
         (
             "    live=parser.parse_args().live",
@@ -99,7 +159,7 @@ GO2 = {
         try:""",
         ),
         ("state=dict(map_nav=", "state=dict(planner=getattr(self.nav,'planner','mppi'),map_nav="),
-    ]
+    ],
 }
 
 

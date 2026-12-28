@@ -1,4 +1,4 @@
-"""Planner only. The Go2 bridge remains the sole motion authority."""
+"""Planner and closed-loop controller. The Go2 bridge remains the sole motion authority."""
 
 from pathlib import Path
 
@@ -17,6 +17,14 @@ def generate_launch_description():
         [
             DeclareLaunchArgument(
                 "body_height", description="Measured base_link height above flat ground in metres"
+            ),
+            Node(
+                package="scan_planner",
+                executable="closed_loop_controller",
+                name="scan_tracking",
+                namespace="agentvln_scan",
+                parameters=[{"max_vx": 0.30, "max_vy": 0.0, "max_vyaw": 0.50, "finish_dist": 0.10}],
+                remappings=[("body_pose", "odom")],
             ),
             Node(
                 package="scan_planner",

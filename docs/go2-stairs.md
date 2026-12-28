@@ -28,4 +28,4 @@ vcs import ~/scan_ws < third_party/scan-planner.repos
 
 1. 先用离线记录的上下行路径分别检查规划。Mode 3 的 `initial_path` 接收 `nav_msgs/msg/Path`，节点对每个路径点的 z 加一次 `grid_map.body_height`。避免把已经加过机身高度的轨迹再加一次。核对路径与里程计的坐标系、时间和传感器外参。
 2. 规划需要带高度的路径和三维感知输入。现有 RGB-D 目标筛选保留 ±5 cm 平地门限，二维 BEV 无法提供逐级高度。现已接入三维点云，楼梯目标仍需单独对接，不直接放宽平地门限。
-3. 先只观测 `/agentvln_scan/planning/bspline`（本版本不启动上游控制器，因而没有冻结反馈）。后续执行需通过同一个运动仲裁器，保留独占控制、急停、接管和失联停车。不可并行启动两个向机器人写速度的控制器。上下行分别核验姿态、净空和落脚稳定性。
+3. 先只观测 `/agentvln_scan/planning/bspline`、`/agentvln_scan/tracked_command` 和 `/agentvln_scan/planning/go2_execution_frozen`。后续执行需通过同一个运动仲裁器，保留独占控制、急停、接管和失联停车。不可并行启动两个向机器人写速度的控制器。上下行分别核验姿态、净空和落脚稳定性。
