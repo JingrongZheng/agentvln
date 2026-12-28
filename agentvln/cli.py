@@ -63,6 +63,7 @@ def parse(argv=None):
     single.add_argument("instruction")
     single.add_argument("--reference", action="append", type=Path, default=[])
     single.add_argument("--backend", choices=["skydive", "go2"], default="skydive")
+    single.add_argument("--planner", choices=["mppi", "scan"], default="mppi")
     single.add_argument("--live", action="store_true", help="Enable physical Go2 motion")
     single.add_argument("--realtime", action="store_true", help="Advance SkyDive during inference")
     bench = cmd.add_parser("bench", help="R2R-CE pilot on Habitat-Sim")
@@ -91,6 +92,8 @@ def parse(argv=None):
         sub.add_argument("--timeout", type=positive, default=60, help="Seconds per VLM decision")
     args = parser.parse_args(argv)
     if args.command == "run":
+        if args.planner == "scan" and not (args.live and args.backend == "go2"):
+            parser.error("--planner scan requires --backend go2 --live")
         if args.live and args.backend != "go2":
             parser.error("--live is only valid with --backend go2")
         if args.realtime and args.backend != "skydive":
@@ -209,7 +212,7 @@ async def dispatch(args):
             with Image.open(path) as image:
                 refs.append(Picture.from_image("User reference", image))
         task = Task(args.instruction, tuple(refs))
-        backend = Go2(args.live) if args.backend == "go2" else SkyDive(args.realtime)
+        backend = Go2(args.live, args.planner) if args.backend == "go2" else SkyDive(args.realtime)
         async with backend as env:
             return await episode(args, task, model, env, args.out)
 

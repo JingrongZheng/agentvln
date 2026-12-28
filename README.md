@@ -101,6 +101,8 @@ python -m agentvln bench --episodes data/val_unseen.json.gz --scenes data/mp3d -
 
 ## Go2 接入
 
+[SCAN-Planner 第三方接入、无电机验证与平地执行](docs/scan.md)。默认使用原 MPPI 配置。
+
 [上下楼梯的实机观察与待验证项](docs/go2-stairs.md) 留到真机阶段。当前仿真优先跑通 R2R-CE `dev10`，再分别比较工具、记忆与上下文管理策略。
 
 沿用 [Go2-SkyDive 的 NX 部署](https://github.com/JingrongZheng/Go2-SkyDive/tree/634945435a6dfaa87308ceee7874c1f9e31dbb41/robot_bridge) 和原有 MPPI。Agent 需在控制桥同一主机运行以共享单调时钟。依次检查前摄、BEV 和控制台服务。以下两条命令都不会打开运动控制连接。
@@ -142,4 +144,4 @@ tools = Tools(go2)
 register_help(tools, reply_text)  # await reply_text(message) 回复当前飞书会话
 ```
 
-求助时先停车，回执只表示已请求协助。继续通行前需观察环境。未启用 TTS。SCAN-Planner 版本与楼梯接入条件见[真机说明](docs/go2-stairs.md)，当前仍由 MPPI 执行。
+求助时先停车，回执只表示已请求协助。继续通行前需观察环境。未启用 TTS。可选 SCAN 生成局部路径，保留 MPPI 跟踪和桥端仲裁。

@@ -1,0 +1,112 @@
+"""Patch the two pinned source trees before building. No hardware or ROS access."""
+
+import argparse
+import hashlib
+from pathlib import Path
+
+HASHES = {
+    "src/planner/scan_planner_msgs/msg/Bspline.msg": (
+        "60040920d4c09184baa540fad8babbec6b3e4e81c7d80522d4bedd048e162fbc",
+        "c068a04828504b8e9e070249b4749ec227ac627304414cb0935d4de734648270",
+    ),
+    "src/planner/plan_manage/include/plan_manage/scan_replan_fsm.h": (
+        "0cde988dc286fd3a9b27a0eb0fc3f1341d7fa6d22dc665bef7140d5e05b0e741",
+        "2247e83cf426e79a0ea3621229e1bda16c739d23d0fd845b44e20e636a5276ee",
+    ),
+    "src/planner/plan_manage/src/scan_replan_fsm.cpp": (
+        "d7857481caab76d720961bac7c03946b3fee0c60e2aee1951730be848afa5f58",
+        "9652adcfe82f8318a673d922950b67e4f1d87cce71e66a8892cbe30af1536c98",
+    ),
+    "robot_bridge/trial.py": (
+        "55987fc6a2b8b494b487fb9881e07463e124a4d9fe136b70c2b060149f43a3c0",
+        "a31c94c94ee7424b61130114d86030f115f8af2645f20924cc655967d318509b",
+    ),
+}
+
+
+def apply(scan, go2, check):
+    files = {}
+    for name, replacements in {**SCAN, **GO2}.items():
+        path = (scan if name in SCAN else go2) / name
+        source = path.read_bytes()
+        if hashlib.sha256(source).hexdigest() == HASHES[name][1]:
+            continue
+        if hashlib.sha256(source).hexdigest() != HASHES[name][0]:
+            raise SystemExit(f"Unexpected source revision or edits: {path}")
+        for old, new in replacements:
+            if source.count(old.encode()) != 1:
+                raise SystemExit(f"Ambiguous patch: {path}")
+            source = source.replace(old.encode(), new.encode())
+        if hashlib.sha256(source).hexdigest() != HASHES[name][1]:
+            raise SystemExit(f"Invalid patch output: {path}")
+        files[path] = source
+    for path, source in files.items():
+        print("Would update" if check else "Updating", path)
+        if not check:
+            path.write_bytes(source)
+
+
+SCAN = {
+    "src/planner/scan_planner_msgs/msg/Bspline.msg": [
+        ("int32 order", "builtin_interfaces/Time request_stamp\nbool emergency\nint32 order")
+    ],
+    "src/planner/plan_manage/include/plan_manage/scan_replan_fsm.h": [
+        (
+            "double body_height_;",
+            "builtin_interfaces::msg::Time request_stamp_;\n    double body_height_;",
+        )
+    ],
+    "src/planner/plan_manage/src/scan_replan_fsm.cpp": [
+        (
+            "bool success = planGlobalTrajByWaypoints(waypoints);",
+            "request_stamp_ = builtin_interfaces::msg::Time();\n"
+            "    bool success = planGlobalTrajByWaypoints(waypoints);\n"
+            "    if (success) request_stamp_ = msg->header.stamp;",
+        ),
+        (
+            "      bspline_pub_->publish(bspline);",
+            "      bspline.request_stamp = request_stamp_;\n      bspline_pub_->publish(bspline);",
+        ),
+        (
+            "\n    bspline_pub_->publish(bspline);",
+            "\n    bspline.request_stamp = request_stamp_;\n"
+            "    bspline.emergency = true;\n    bspline_pub_->publish(bspline);",
+        ),
+    ],
+}
+GO2 = {
+    "robot_bridge/trial.py": [
+        (
+            "    live=parser.parse_args().live",
+            """    parser.add_argument('--scan',action='store_true')
+    args=parser.parse_args()
+    live=args.live
+    if args.scan and not live:
+        parser.error('--scan requires the live bridge')""",
+        ),
+        (
+            "        from navigation import Navigator",
+            """        if args.scan:
+            from agentvln.scan import ScanNavigator as Navigator
+        else:
+            from navigation import Navigator""",
+        ),
+        (
+            "        next_send=0\n        try:",
+            """        if hasattr(self.nav,'attach'):
+            self.nav.attach(node,self.guard)
+        next_send=0
+        try:""",
+        ),
+        ("state=dict(map_nav=", "state=dict(planner=getattr(self.nav,'planner','mppi'),map_nav="),
+    ]
+}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scan", type=Path)
+    parser.add_argument("go2", type=Path)
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    apply(args.scan, args.go2, args.check)

@@ -20,6 +20,7 @@ agentvln = ["splits/*.csv", "backends/*.js", "vendor/go2/LICENSE", "vendor/go2/*
 
 [project.optional-dependencies]
 interop = ["aiohttp>=3.9"]
+scan = ["scipy>=1.8"]
 
 [tool.ruff]
 line-length = 100

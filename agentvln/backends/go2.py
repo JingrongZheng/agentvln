@@ -88,7 +88,8 @@ def sample(depth, k, height, args, ground):
 class Trial:
     """Single owner socket. Never reconnect, resume or re-arm after loss of authority."""
 
-    def __init__(self):
+    def __init__(self, planner="mppi"):
+        self.planner = planner
         self.lock = asyncio.Lock()
         self.state = {}
         self.pump = self.ws = None
@@ -100,6 +101,9 @@ class Trial:
         state = json.loads(await asyncio.wait_for(self.ws.recv(), 0.18))
         self.state = state
         self.last = time.monotonic()
+        actual = state.get("planner", "mppi")
+        if actual != self.planner:
+            raise RuntimeError(f"Planner mismatch: expected {self.planner}, bridge reports {actual}")
         if not (
             state.get("profile") == "go2-v4"
             and state.get("live") is True
@@ -168,9 +172,9 @@ class Trial:
 
 
 class Go2:
-    def __init__(self, live=False):
+    def __init__(self, live=False, planner="mppi"):
         self.mode = "live" if live else "read-only"
-        self.trial = Trial() if live else None
+        self.trial = Trial(planner) if live else None
         self.steps = self.serial = 0
         self.capabilities = {"map", "pixel_depth"}
         if live:
@@ -207,6 +211,7 @@ class Go2:
                 await self.trial.start()
             state = await self.trial.send("ping")
             motion = {key: state[key] for key in ("reason", "action", "goal", "resting")}
+            motion["planner"] = self.trial.planner
             self.seq = state["seq"]
         self.serial += 1
         self.obs = Observation(

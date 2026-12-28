@@ -1,0 +1,101 @@
+"""Stock bridge gate + navigation code. No ROS graph, motors or MPPI weights."""
+
+import asyncio
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace as Obj
+from unittest.mock import Mock, patch
+
+import numpy as np
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from agentvln.backends.go2 import Trial, connect
+from agentvln.scan import ScanMixin
+from tests.test_scan import curve, stamp
+
+
+async def check(checkout):
+    sys.path.insert(0, str(checkout / "robot_bridge"))
+    from navigation import Navigator
+    from trial import Bridge
+
+    class ScanTestNav(ScanMixin, Navigator):
+        pass
+
+    tracker = Mock()
+    tracker.compute.return_value = dict(phase="mppi_move", vx=0.1, vy=0.0, wz=0.0)
+    nav = ScanTestNav(factory=lambda: tracker, estimator=Obj(ready=True, update=lambda *_: (0, 0)))
+    bridge = Bridge(True, nav)
+    bridge.level = bridge.idle = bridge.standing = True
+    bridge.clear = ["forward"]
+    bridge.brake = Obj(is_alive=lambda: True)
+    node = Mock()
+    node.count_publishers.return_value = 1
+    clock = node.get_clock.return_value.now.return_value
+    clock.to_msg.return_value = stamp(1000)
+    clock.nanoseconds = 1200
+    pub = node.create_publisher.return_value
+    pub.get_subscription_count.return_value = 1
+
+    def pose():
+        return Obj(pose=Obj(position=Obj(), orientation=Obj()))
+
+    modules = {
+        "scan_planner_msgs.msg": Obj(Bspline=curve),
+        "geometry_msgs.msg": Obj(PoseStamped=pose),
+        "nav_msgs.msg": Obj(Path=lambda: Obj(poses=[], header=Obj())),
+        "std_msgs.msg": Obj(Header=Obj),
+    }
+    app = web.Application()
+    app.router.add_get("/trial", bridge.socket)
+    async with TestServer(app) as srv:
+
+        def local(uri, **kwargs):
+            return connect(uri, port=srv.port, **kwargs)
+
+        with patch.dict(sys.modules, modules), patch("agentvln.backends.go2.connect", local):
+            nav.attach(node, bridge.guard)
+            receive, ready = [c.args[2] for c in node.create_subscription.call_args_list]
+            now = time.monotonic()
+            bridge.state = bridge.camera = bridge.grid = bridge.worker = bridge.services = now
+            nav.observe(
+                dict(
+                    x=0.0,
+                    y=0.0,
+                    height=0.3,
+                    yaw=0.0,
+                    stamp=now,
+                    skew=0,
+                    center=[30.0, 30.0],
+                    grid=[0] * 3600,
+                ),
+                now,
+            )
+            ready(Obj(frame_id="odom", stamp=stamp(1150)))
+            client = Trial("scan")
+            try:
+                await client.start()
+                reply = await client.send("nav", frame=now, forward=1.0, left=0.0, height=0.0)
+                assert reply["action"] == "nav", reply
+                target = pub.publish.call_args.args[0].poses[-1].pose.position
+                assert (target.x, target.y, target.z) == (1.0, 0.0, 0.0)
+                assert nav.step(now + 0.01, bridge.clear)[0] == (0.0, 0.0, 0.0)
+                tracker.compute.assert_not_called()
+                receive(curve())
+                assert nav.step(now + 0.04, bridge.clear)[0] == (0.1, 0.0, 0.0)
+                assert np.max(tracker.compute.call_args.args[0][:, 1]) > 0.13
+                assert nav.step(now + 0.05, [])[0] is None
+                msg = curve()
+                msg.emergency = True
+                receive(msg)
+                assert nav.step(now + 0.07, bridge.clear)[0] is None
+                assert (await client.send("halt"))["action"] is None
+            finally:
+                await client.close()
+    print("SCAN bridge contract OK (synthetic ROS and tracker)")
+
+
+if __name__ == "__main__":
+    asyncio.run(check(Path(sys.argv[1]).resolve()))
