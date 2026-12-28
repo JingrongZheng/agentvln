@@ -54,19 +54,29 @@ def measure(depth, k, height, u, v, rx=2, ry=2):
     right, down = (x - k["cx"]) * d / k["fx"], (y - k["cy"]) * d / k["fy"]
     pitch = math.radians(-10.4)
     c, s = math.cos(pitch), math.sin(pitch)
+    base_z = 0.098 - c * down + s * d
     return dict(
         forward=0.30 + s * down + c * d,
         left=-right,
-        height=height + 0.098 - c * down + s * d,
+        base_z=base_z,
+        height=height + base_z,
         optical_z_m=d,
         pixel=[x, y],
     )
 
 
 def sample(depth, k, height, args, ground):
+    def height_ok(point):
+        if not point:
+            return False
+        if ground:
+            return abs(point["height"]) <= 0.05
+        # 3D mode (SCAN-Planner): allow upstairs/downstairs targets, reject extreme outliers.
+        return -1.5 <= point["height"] <= 2.0
+
     if "u" in args:
         point = measure(depth, k, height, args["u"] * 639, args["v"] * 479)
-        return point if point and (not ground or abs(point["height"]) <= 0.05) else None
+        return point if height_ok(point) else None
     x, y = args["u0"] * 639, args["v0"] * 479
     w, h = args["u1"] * 639 - x, args["v1"] * 479 - y
     fractions = (0.15, 0.325, 0.5, 0.675, 0.85)
@@ -80,7 +90,7 @@ def sample(depth, k, height, args, ground):
             if min(rx, ry) < 2:
                 continue
         point = measure(depth, k, height, x + w * a, y + h * b, rx, ry)
-        if point and abs(point["height"]) <= 0.05:
+        if height_ok(point):
             return point
     return None
 
@@ -174,11 +184,16 @@ class Trial:
 class Go2:
     def __init__(self, live=False, planner="mppi"):
         self.mode = "live" if live else "read-only"
+        self.planner = planner
         self.trial = Trial(planner) if live else None
         self.steps = self.serial = 0
+        self.bev = None
         self.capabilities = {"map", "pixel_depth"}
         if live:
-            self.capabilities.update(("goto_pixel", "goto_region", "step"))
+            self.capabilities.update(("goto_pixel", "goto_region"))
+            # In SCAN mode, disable direct `step` so all motion flows through SCAN-Planner.
+            if planner != "scan":
+                self.capabilities.add("step")
 
     async def __aenter__(self):
         self.http = httpx.AsyncClient(base_url="http://127.0.0.1:4176", trust_env=False, timeout=1)
@@ -190,6 +205,43 @@ class Go2:
         await self.http.aclose()
 
     async def observe(self, four=False):
+        if self.planner == "scan":
+            rgb = await self.http.get("/rgbd")
+            stamp = float(rgb.raise_for_status().headers["X-Frame"])
+            jpeg, self.depth, self.k = decode_rgbd(rgb.content)
+            if not 0 <= time.monotonic() - stamp <= 0.6:
+                raise ValueError("Invalid or stale Go2 RGB-D frame. Run on the bridge host.")
+            # BEV is optional in SCAN mode; do not block navigation if /data is absent or stale.
+            d = None
+            try:
+                bev_resp = await self.http.get("/data")
+                if bev_resp.status_code == 200:
+                    d = bev_resp.json()
+            except Exception:  # noqa: BLE001
+                d = None
+            self.bev = d
+            motion = {"mode": "read-only", "planner": "scan"}
+            pose = {k: d[k] for k in ("x", "y", "yaw")} if d and all(k in d for k in ("x", "y", "yaw")) else {"x": 0.0, "y": 0.0, "yaw": 0.0}
+            if self.trial:
+                if not self.trial.ws:
+                    await self.trial.start()
+                state = await self.trial.send("ping")
+                motion = {key: state.get(key) for key in ("reason", "action", "goal", "resting")}
+                motion["planner"] = self.trial.planner
+                self.seq = state["seq"]
+                if isinstance(state.get("pose"), dict):
+                    pose = state["pose"]
+            self.serial += 1
+            self.obs = Observation(
+                f"go2-{self.serial}",
+                stamp,
+                pose,
+                motion,
+                (Picture("front", jpeg),),
+                dict(intrinsics=self.k, body_height=0.30),
+            )
+            return self.obs
+
         rgb, bev = await asyncio.gather(self.http.get("/rgbd"), self.http.get("/data"))
         stamp = float(rgb.raise_for_status().headers["X-Frame"])
         jpeg, self.depth, self.k = decode_rgbd(rgb.content)
@@ -229,20 +281,33 @@ class Go2:
             return Result.rejected("Obsolete observation")
         d = self.bev
         if call.name == "map":
+            if not d or "grid" not in d:
+                return Result.rejected("BEV map unavailable")
             grid = np.asarray(d["grid"]).reshape(60, 60)[::-1]
             center = (d["center"][0], 60 - d["center"][1])
             return Result(dict(status="ok", source=obs.id), (costmap(grid, center, d["yaw"]),))
         if call.name != "step":
-            p = sample(self.depth, self.k, d["height"], call.args, call.name != "pixel_depth")
+            # In SCAN mode, pass full 3D relative coordinates without the flat-ground ±5 cm lock.
+            flat_only = call.name != "pixel_depth" and self.planner != "scan"
+            body_h = float(d["height"]) if (d and isinstance(d.get("height"), (int, float)) and d["height"] > 0) else 0.30
+            p = sample(self.depth, self.k, body_h, call.args, flat_only)
             if not p:
-                return Result.rejected("Insufficient valid depth or no floor")
+                return Result.rejected(
+                    "Insufficient valid depth or no floor"
+                    if flat_only
+                    else "Insufficient valid depth"
+                )
             if call.name == "pixel_depth":
-                return Result(dict(status="ok", frame="body forward/left/height, metres", **p))
+                return Result(dict(status="ok", frame="body forward/left/base_z/height, metres", **p))
             if p["forward"] <= 0 or not 0.35 <= math.hypot(p["forward"], p["left"]) <= 2.8:
-                return Result.rejected("Choose floor 0.35 to 2.8 m ahead")
+                return Result.rejected("Choose target 0.35 to 2.8 m ahead")
             cmd = "nav"
             fields = dict(
-                frame=obs.timestamp, forward=p["forward"], left=p["left"], height=p["height"]
+                frame=obs.timestamp,
+                forward=p["forward"],
+                left=p["left"],
+                base_z=p["base_z"],
+                height=p["height"],
             )
         else:
             cmd = {"forward": "forward", "left": "ccw", "right": "cw"}[call.args["action"]]

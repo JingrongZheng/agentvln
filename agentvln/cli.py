@@ -82,7 +82,7 @@ def parse(argv=None):
         )
     for sub in (single, bench):
         sub.add_argument("--memory", choices=["visual", "text", "last"], default="visual")
-        sub.add_argument("--context", choices=["full", "recent", "summary"], default="recent")
+        sub.add_argument("--context", choices=["full", "recent", "summary"], default="summary")
         sub.add_argument("--window", type=positive, default=5)
         sub.add_argument(
             "--disable", action="append", choices=sorted(DEFINITIONS.keys() - {"stop"}), default=[]

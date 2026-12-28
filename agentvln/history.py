@@ -24,9 +24,10 @@ SUMMARY = function(
 
 
 class Trace:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, on_event=None):
         path.mkdir(parents=True, exist_ok=False)
         self.path = path
+        self.on_event = on_event
 
     def pictures(self, prefix, pictures):
         names = []
@@ -39,6 +40,8 @@ class Trace:
     def log(self, event, **data):
         with (self.path / "events.jsonl").open("a", encoding="utf8") as f:
             f.write(encode(dict(event=event, t=time.monotonic(), **data)) + "\n")
+        if self.on_event is not None:
+            self.on_event(event, data)
 
 
 class Memory:

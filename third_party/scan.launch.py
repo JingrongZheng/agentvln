@@ -47,7 +47,7 @@ def generate_launch_description():
                 ],
                 remappings=[
                     ("body_pose", "/agentvln_scan/odom"),
-                    ("sensor_pose", "/agentvln_scan/odom"),
+                    ("sensor_pose", "/agentvln_scan/sensor_odom"),
                     ("cloud", "/agentvln_scan/cloud"),
                     ("initial_path", "/agentvln_scan/initial_path"),
                     ("planning/bspline", "/agentvln_scan/planning/bspline"),

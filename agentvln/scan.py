@@ -1,16 +1,61 @@
-"""SCAN Mode 3 reference provider for the pinned Go2-SkyDive bridge."""
+"""Standalone 3D SCAN-Planner Mode 3 adapter for Go2 (no legacy Navigator or 2D BEV gating)."""
 
+from collections import deque
 import math
 import time
 
 import numpy as np
-from scipy.interpolate import BSpline
 
 NS = "/agentvln_scan/"
+
+# Proven Go2 classicMove effective velocity bounds (see shared/lightnav/CONTROL.md)
+VX_ACTIVE = 0.30
+VX_DEADBAND = 0.05
+WZ_MIN = 0.20
+WZ_MAX = 0.50
+WZ_DEADBAND = 0.05
+MAX_SPLINE_TTL_S = 30.0
 
 
 def nanos(stamp):
     return stamp.sec * 1_000_000_000 + stamp.nanosec
+
+
+def quat_to_matrix(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
+    """Convert unit quaternion (x, y, z, w) to 3x3 rotation matrix (pure NumPy)."""
+    n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if not math.isfinite(n) or n < 1e-9:
+        raise ValueError("Invalid quaternion")
+    x, y, z, w = qx / n, qy / n, qz / n, qw / n
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ],
+        dtype=float,
+    )
+
+
+def _eval_cubic_bspline(knots: np.ndarray, points: np.ndarray, us: np.ndarray) -> np.ndarray:
+    """Evaluate a degree-3 B-spline at parameter values `us` using Cox-de Boor (pure NumPy)."""
+    n = len(points)
+    p = 3
+    out = np.empty((len(us), 3), dtype=float)
+    for idx, u in enumerate(us):
+        if u >= knots[n]:
+            k = n - 1
+        else:
+            k = int(np.searchsorted(knots, u, side="right")) - 1
+            k = max(p, min(k, n - 1))
+        d = points[k - p : k + 1].copy()
+        for r in range(1, p + 1):
+            for j in range(p, r - 1, -1):
+                denom = knots[j + 1 + k - r] - knots[j + k - p]
+                alpha = (u - knots[j + k - p]) / denom if denom > 1e-12 else 0.0
+                d[j] = (1.0 - alpha) * d[j - 1] + alpha * d[j]
+        out[idx] = d[p]
+    return out
 
 
 def sample_curve(msg):
@@ -26,31 +71,53 @@ def sample_curve(msg):
         or not 0 < knots[-4] - knots[3] <= 60
     ):
         raise ValueError("Invalid SCAN spline")
-    spline = BSpline(knots, points, 3, extrapolate=False)
-    xyz = spline(np.linspace(knots[3], knots[-4], 101))
+    xyz = _eval_cubic_bspline(knots, points, np.linspace(knots[3], knots[-4], 101))
     spacing = np.linalg.norm(np.diff(xyz, axis=0), axis=1)
     if not np.isfinite(xyz).all() or spacing.max() > 0.18 or spacing.sum() < 0.02:
         raise ValueError("Discontinuous or stationary SCAN spline")
     return xyz
 
 
-def reference(xyz, pose, height):
-    """Follow a bounded forward segment. Never flatten a stair route for MPPI."""
-    if not math.isfinite(height):
-        raise ValueError("Invalid base height")
-    x, y, _ = pose
-    distance = np.linalg.norm(xyz[:, :2] - [x, y], axis=1)
-    first = int(distance.argmin())
-    if distance[first] > 0.25 or abs(xyz[:, 2] - height).max() > 0.08:
-        raise ValueError("Off path or non-level trajectory")
-    path = xyz[first:, :2]
-    delta = np.diff(path, axis=0)
-    arc = np.cumsum(np.linalg.norm(delta, axis=1))
-    if not len(arc) or arc[-1] < 0.02:
-        raise ValueError("No forward reference")
-    idx = np.searchsorted(arc, np.linspace(0, min(arc[-1], 2.8), 11)[1:])
-    angles = np.arctan2(delta[idx, 1], delta[idx, 0])
-    return np.column_stack((path[idx + 1], angles))
+def validate_curve(xyz: np.ndarray, pose_3d) -> np.ndarray:
+    """Validate 3D SCAN trajectory proximity without flat-ground height locks or 2D MPPI resampling."""
+    pos = np.asarray(pose_3d[:3], dtype=float)
+    if not np.isfinite(pos).all():
+        raise ValueError("Invalid 3D pose")
+    if len(pose_3d) >= 3:
+        dist = np.linalg.norm(xyz - pos, axis=1)
+    else:
+        dist = np.linalg.norm(xyz[:, :2] - pos[:2], axis=1)
+    if float(dist.min()) > 0.40:
+        raise ValueError("Off path")
+    return xyz
+
+
+def goal_in_odom_6dof(pose_xyz, quat_xyzw, point_base) -> tuple[float, float, float]:
+    """Full 6-DoF transform: W_p = W_t_B + W_R_B(q) @ B_p."""
+    t_b = np.asarray(pose_xyz, dtype=float)
+    p_b = np.asarray(point_base, dtype=float)
+    if not (np.isfinite(t_b).all() and np.isfinite(p_b).all()):
+        raise ValueError("Non-finite 6-DoF pose or target")
+    rot = quat_to_matrix(*quat_xyzw)
+    w_p = t_b + rot @ p_b
+    return (float(w_p[0]), float(w_p[1]), float(w_p[2]))
+
+
+def shape_velocity(vx: float, vy: float, wz: float) -> tuple[float, float, float]:
+    """Adapt continuous SCAN closed-loop velocity to Go2 classicMove effective bounds.
+
+    - Forward velocity: 0 or VX_ACTIVE (0.30 m/s) when above VX_DEADBAND.
+    - Lateral velocity: always 0.
+    - Yaw velocity: 0 or clamped to [WZ_MIN, WZ_MAX] (0.20..0.50 rad/s) when above WZ_DEADBAND.
+    - Reverse motion (vx < 0) is rejected as invalid.
+    """
+    if not all(map(math.isfinite, (vx, vy, wz))):
+        raise ValueError("Non-finite SCAN velocity")
+    if vx < -1e-4 or abs(vy) > 0.05 or vx > 0.35 or abs(wz) > 0.60:
+        raise ValueError("SCAN velocity out of safety bounds")
+    out_x = VX_ACTIVE if vx >= VX_DEADBAND else 0.0
+    out_w = math.copysign(min(WZ_MAX, max(WZ_MIN, abs(wz))), wz) if abs(wz) >= WZ_DEADBAND else 0.0
+    return (out_x, 0.0, out_w)
 
 
 class ScanRoute:
@@ -59,6 +126,8 @@ class ScanRoute:
         self.xyz = None
         self.failure = None
         self.last_start = -1
+        self.sent = 0.0
+        self.expires = 0.0
 
     def begin(self, token, now):
         self.token = token
@@ -87,9 +156,11 @@ class ScanRoute:
             self.failure = str(exc)
             return
         self.last_start = start
-        self.expires = now + min(1.5, msg.knots[-4] - msg.knots[3]) - (ros_ns - start) / 1e9
+        # Use the spline's actual duration (no artificial 1.5s expiry cap).
+        duration = min(MAX_SPLINE_TTL_S, float(msg.knots[-4] - msg.knots[3]))
+        self.expires = now + duration - (ros_ns - start) / 1e9
 
-    def path(self, now, pose, height):
+    def check(self, now, pose_3d):
         if self.failure:
             raise ValueError(self.failure)
         if self.xyz is None:
@@ -98,7 +169,7 @@ class ScanRoute:
             return None
         if now >= self.expires:
             raise ValueError("SCAN trajectory expired")
-        return reference(self.xyz, pose, height)
+        return validate_curve(self.xyz, pose_3d)
 
 
 def path_message(stamp, points):
@@ -121,20 +192,43 @@ def path_message(stamp, points):
     return path
 
 
-class ScanMixin:
+class ScanNavigator:
+    """Standalone 3D SCAN-Planner execution adapter (does not inherit legacy MPPI Navigator)."""
+
     planner = "scan"
+    body_height = 0.30
+
+    def __init__(self):
+        self.node = None
+        self.route = ScanRoute()
+        self.sensor_t = -math.inf
+        self.odom_t = -math.inf
+        self.pose_history: deque[tuple[float, tuple[float, float, float], tuple[float, float, float, float]]] = deque(maxlen=128)
+        self.goal = None
+        self.goal_3d = None
+        self.command = None
+        self.pub = None
 
     def attach(self, node, guard):
-        from nav_msgs.msg import Path
+        from nav_msgs.msg import Odometry, Path
         from scan_planner_msgs.msg import Bspline, TrackedCommand
         from std_msgs.msg import Header
 
         if not hasattr(Bspline(), "request_stamp"):
             raise RuntimeError("Rebuild SCAN with the AgentVLN message patch")
         self.node = node
-        self.route = ScanRoute()
-        self.sensor_t = -math.inf
         self.pub = node.create_publisher(Path, NS + "initial_path", 1)
+
+        def on_odom(msg):
+            p = msg.pose.pose.position
+            q = msg.pose.pose.orientation
+            if all(map(math.isfinite, (p.x, p.y, p.z, q.x, q.y, q.z, q.w))):
+                now_mono = time.monotonic()
+                with guard:
+                    self.odom_t = now_mono
+                    self.pose_history.append(
+                        (now_mono, (float(p.x), float(p.y), float(p.z)), (float(q.x), float(q.y), float(q.z), float(q.w)))
+                    )
 
         def on_plan(msg):
             with guard:
@@ -146,8 +240,6 @@ class ScanMixin:
                 with guard:
                     self.sensor_t = time.monotonic() - age / 1e9
 
-        self.command = None
-
         def on_command(msg):
             with guard:
                 if (
@@ -156,57 +248,97 @@ class ScanMixin:
                 ):
                     self.command = msg
 
+        node.create_subscription(Odometry, NS + "odom", on_odom, 10)
         node.create_subscription(TrackedCommand, NS + "tracked_command", on_command, 1)
         node.create_subscription(Bspline, NS + "planning/bspline", on_plan, 5)
         node.create_subscription(Header, NS + "cloud_ready", on_sensor, 1)
 
+    def update(self, *args, **kwargs):
+        """No-op for legacy BEV grid updates; SCAN consumes Point-LIO directly."""
+
+    def reset(self):
+        self.goal = None
+        self.goal_3d = None
+        self.command = None
+        self.route = ScanRoute()
+
+    def _pose_at(self, frame_t: float | None):
+        if not self.pose_history:
+            return None
+        if frame_t is None:
+            return self.pose_history[-1]
+        best = min(self.pose_history, key=lambda item: abs(item[0] - frame_t))
+        if abs(best[0] - frame_t) > 0.5:
+            return None
+        return best
+
     def submit(self, packet, now):
         if (
-            not hasattr(self, "pub")
+            self.pub is None
             or now - self.sensor_t > 0.35
+            or now - self.odom_t > 0.35
             or self.pub.get_subscription_count() != 1
             or self.node.count_publishers(NS + "initial_path") != 1
         ):
             return "SCAN not ready"
-        # The upstream camera validator transforms the source-frame point using
-        # pose history and checks ground height, range and the arrival disk.
         stamp = self.node.get_clock().now().to_msg()
         token = nanos(stamp)
         if token <= 0 or token <= (self.route.token or 0):
             return "SCAN clock unavailable"
-        error = super().submit(packet, now)
-        if error:
-            return error
+        try:
+            forward = float(packet["forward"])
+            left = float(packet["left"])
+            base_z = float(packet["base_z"]) if "base_z" in packet else float(packet.get("height", 0.0)) - self.body_height
+            frame_t = float(packet["frame"]) if "frame" in packet else None
+        except (KeyError, TypeError, ValueError):
+            return "Invalid 3D target packet"
+        if forward <= 0 or not 0.35 <= math.hypot(forward, left) <= 2.8:
+            return "Target out of range (0.35..2.8 m)"
+        if not -1.8 <= base_z <= 1.8:
+            return "Target Z out of range (-1.8..1.8 m)"
+
+        matched = self._pose_at(frame_t)
+        if matched is None:
+            return "No synchronized 6-DoF pose for frame"
+        _, pose_xyz, quat_xyzw = matched
+
+        try:
+            goal_3d = goal_in_odom_6dof(pose_xyz, quat_xyzw, (forward, left, base_z))
+        except ValueError as exc:
+            return str(exc)
+
+        self.goal = [round(goal_3d[0], 3), round(goal_3d[1], 3), round(goal_3d[2], 3)]
+        self.goal_3d = goal_3d
         self.command = None
         self.route.begin(token, now)
-        self.scan_z = float(self.d["height"])
-        self.path = None
         try:
-            # The Go2 BEV uses odom floor z=0. Mode 3 adds grid_map.body_height.
-            self.pub.publish(path_message(stamp, [(*self.goal, 0.0)]))
+            self.pub.publish(path_message(stamp, [goal_3d]))
         except Exception:
             self.route.failure = "SCAN publish failed"
             raise
         return ""
 
-    def step(self, now, clear):
+    def step(self, now, clear=None):
         if (
-            now - self.sensor_t > 0.35
-            or now - self.time > 0.35
+            self.pub is None
+            or now - self.sensor_t > 0.35
+            or now - self.odom_t > 0.35
             or self.pub.get_subscription_count() != 1
             or self.node.count_publishers(NS + "initial_path") != 1
         ):
             return None, "SCAN sensor or planner unavailable"
         if self.route.failure:
             return None, self.route.failure
-        return super().step(now, clear)
-
-    def scan_command(self, now, clear):
+        if not self.pose_history:
+            return None, "Odometry unavailable"
+        _, pose_xyz, _ = self.pose_history[-1]
+        if self.goal_3d is not None and math.dist(pose_xyz, self.goal_3d) <= 0.20:
+            return None, "已到达目标"
         try:
-            path = self.route.path(now, self.pose, self.scan_z)
+            curve = self.route.check(now, pose_xyz)
         except ValueError as exc:
             return None, str(exc)
-        if path is None:
+        if curve is None:
             return (0.0, 0.0, 0.0), "SCAN planning"
         cmd = self.command
         ros_now = self.node.get_clock().now().nanoseconds
@@ -219,23 +351,10 @@ class ScanMixin:
         if not 0 <= ros_now - nanos(cmd.stamp) < 100_000_000:
             return None, "SCAN command expired"
         v = cmd.velocity
-        x, y, w = v.linear.x, v.linear.y, v.angular.z
-        if x == y == w == 0:
+        try:
+            vx, vy, wz = shape_velocity(v.linear.x, v.linear.y, v.angular.z)
+        except ValueError as exc:
+            return None, str(exc)
+        if vx == vy == wz == 0.0:
             return (0.0, 0.0, 0.0), "SCAN stationary"
-        return self.checked_velocity(x, y, w, clear, math.dist(self.pose[:2], self.goal))
-
-
-def ScanNavigator():
-    from navigation import Navigator
-
-    class ScanBridge(ScanMixin, Navigator):
-        pass
-
-    # SCAN consumes odometry directly. Keep the bridge's pose history and validation.
-    class PoseHistory:
-        ready = False
-
-        def update(self, pose, stamp):
-            self.ready = True
-
-    return ScanBridge(factory=lambda: None, estimator=PoseHistory())
+        return (vx, vy, wz), "导航中"

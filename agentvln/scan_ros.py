@@ -1,4 +1,4 @@
-"""Sensor adapter and non-actuating path probe for the SCAN ROS 2 workspace."""
+"""Sensor adapter (Point-LIO or raw utlidar) and non-actuating path probe for SCAN-Planner."""
 
 import argparse
 import json
@@ -8,12 +8,55 @@ from collections import deque
 from pathlib import Path
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
-from .scan import NS, nanos, path_message, sample_curve
+from .scan import NS, nanos, path_message, quat_to_matrix, sample_curve
+
+# Calibrated Go2 base_link -> utlidar_lidar extrinsics (go2_published_cloud_geometry.json)
+LIDAR_IN_BASE_T = np.array([0.282160, 0.0, 0.0], dtype=float)
+LIDAR_IN_BASE_Q = (0.871312, -0.473081, 0.114618, -0.062233)
+
+
+def _quat_mul(q1, q2):
+    x1, y1, z1, w1 = q1
+    x2, y2, z2, w2 = q2
+    return (
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+    )
+
+
+def lidar_pose_from_body(pos_xyz, quat_xyzw):
+    """Compute world sensor_pose (L2 lidar) from body_pose using calibrated Go2 extrinsics."""
+    rot = quat_to_matrix(*quat_xyzw)
+    sensor_pos = np.asarray(pos_xyz, dtype=float) + rot @ LIDAR_IN_BASE_T
+    sensor_q = _quat_mul(quat_xyzw, LIDAR_IN_BASE_Q)
+    return tuple(map(float, sensor_pos)), tuple(map(float, sensor_q))
+
+
+def _extract_xyz_array(msg) -> np.ndarray:
+    offsets = {f.name: f.offset for f in msg.fields}
+    if not {"x", "y", "z"} <= offsets.keys() or msg.is_bigendian:
+        raise ValueError("Unexpected PointCloud2 format")
+    n = msg.width * msg.height
+    if n < 1:
+        raise ValueError("Empty cloud")
+    arr = np.frombuffer(msg.data, dtype=np.uint8).reshape(n, msg.point_step)
+    ox, oy, oz = offsets["x"], offsets["y"], offsets["z"]
+    x = np.ascontiguousarray(arr[:, ox : ox + 4]).view("<f4").ravel()
+    y = np.ascontiguousarray(arr[:, oy : oy + 4]).view("<f4").ravel()
+    z = np.ascontiguousarray(arr[:, oz : oz + 4]).view("<f4").ravel()
+    pts = np.column_stack((x, y, z))
+    pts = pts[np.isfinite(pts).all(axis=1)]
+    if not len(pts):
+        raise ValueError("Empty or invalid cloud")
+    return pts
 
 
 def cloud_xyz(msg, pose, transform):
+    from scipy.spatial.transform import Rotation
+
     if (
         msg.header.frame_id != "utlidar_lidar"
         or msg.height != 1
@@ -37,7 +80,85 @@ def cloud_xyz(msg, pose, transform):
     return world.astype(np.float32)
 
 
+def filter_world_self_points(pts: np.ndarray, pose) -> np.ndarray:
+    """Remove points inside the Go2 torso bounding box around `pose` in odom frame."""
+    p = pose.position
+    dx = pts[:, 0] - p.x
+    dy = pts[:, 1] - p.y
+    dz = pts[:, 2] - p.z
+    keep = (dx * dx + dy * dy > 0.42 * 0.42) | (np.abs(dz) > 0.25)
+    return pts[keep].astype(np.float32)
+
+
+def sensors_pointlio(node, odom_topic="/odom", cloud_topic="/cloud_registered"):
+    """Relay Point-LIO `/odom` and `/cloud_registered` directly to SCAN-Planner."""
+    from nav_msgs.msg import Odometry
+    from rclpy.qos import qos_profile_sensor_data
+    from sensor_msgs.msg import PointCloud2
+    from sensor_msgs_py.point_cloud2 import create_cloud_xyz32
+    from std_msgs.msg import Header
+
+    odom_pub = node.create_publisher(Odometry, NS + "odom", 5)
+    sensor_pub = node.create_publisher(Odometry, NS + "sensor_odom", 5)
+    cloud_pub = node.create_publisher(PointCloud2, NS + "cloud", 1)
+    ready_pub = node.create_publisher(Header, NS + "cloud_ready", 1)
+    poses = deque(maxlen=64)
+    last = -1
+
+    def fresh(stamp):
+        return 0 <= node.get_clock().now().nanoseconds - stamp <= 500_000_000
+
+    def on_odom(msg):
+        stamp = nanos(msg.header.stamp)
+        p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        if (
+            all(map(math.isfinite, (p.x, p.y, p.z, q.x, q.y, q.z, q.w)))
+            and abs(math.hypot(q.x, q.y, q.z, q.w) - 1.0) < 0.02
+            and fresh(stamp)
+            and (not poses or stamp > poses[-1][0])
+        ):
+            poses.append((stamp, msg.pose.pose))
+            msg.header.frame_id = "odom"
+            msg.child_frame_id = "base_link"
+            odom_pub.publish(msg)
+
+            # Publish distinct L2 sensor_pose for SCAN raycasting & local map updates
+            s_pos, s_q = lidar_pose_from_body((p.x, p.y, p.z), (q.x, q.y, q.z, q.w))
+            s_msg = Odometry()
+            s_msg.header = msg.header
+            s_msg.child_frame_id = "utlidar_lidar"
+            s_msg.pose.pose.position.x, s_msg.pose.pose.position.y, s_msg.pose.pose.position.z = s_pos
+            (
+                s_msg.pose.pose.orientation.x,
+                s_msg.pose.pose.orientation.y,
+                s_msg.pose.pose.orientation.z,
+                s_msg.pose.pose.orientation.w,
+            ) = s_q
+            sensor_pub.publish(s_msg)
+
+    def on_cloud(msg):
+        nonlocal last
+        stamp = nanos(msg.header.stamp)
+        if not poses or stamp <= last or not fresh(stamp):
+            return
+        t, pose = min(poses, key=lambda v: abs(v[0] - stamp))
+        if abs(t - stamp) > 150_000_000:
+            return
+        xyz = filter_world_self_points(_extract_xyz_array(msg), pose)
+        if not len(xyz):
+            return
+        header = Header(stamp=msg.header.stamp, frame_id="odom")
+        cloud_pub.publish(create_cloud_xyz32(header, xyz))
+        last = stamp
+        if cloud_pub.get_subscription_count() and odom_pub.get_subscription_count():
+            ready_pub.publish(header)
+
+    node.create_subscription(Odometry, odom_topic, on_odom, qos_profile_sensor_data)
+    node.create_subscription(PointCloud2, cloud_topic, on_cloud, qos_profile_sensor_data)
+
+
 def sensors(node):
+    """Legacy raw `/utlidar/robot_odom` + `/utlidar/cloud` adapter."""
     from local_bev import transform_utlidar_to_base
     from nav_msgs.msg import Odometry
     from rclpy.qos import qos_profile_sensor_data
@@ -125,6 +246,12 @@ def main():
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
+        "--source",
+        choices=["pointlio", "utlidar"],
+        default="pointlio",
+        help="Odometry & cloud source: Point-LIO (/odom + /cloud_registered) or raw utlidar",
+    )
+    p.add_argument(
         "--probe", type=Path, help="JSON list of ground [x,y,z] in odom, with motors disconnected"
     )
     args = p.parse_args()
@@ -137,7 +264,10 @@ def main():
                 p.error("Expected nonempty [[x,y,z],...]")
             print(json.dumps(probe(node, points).tolist(), allow_nan=False))
         else:
-            sensors(node)
+            if args.source == "pointlio":
+                sensors_pointlio(node)
+            else:
+                sensors(node)
             rclpy.spin(node)
     finally:
         node.destroy_node()
