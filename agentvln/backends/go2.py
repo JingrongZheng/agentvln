@@ -6,6 +6,8 @@ import asyncio
 import io
 import json
 import math
+import os
+from pathlib import Path
 import struct
 import time
 
@@ -39,7 +41,29 @@ def decode_rgbd(data):
     return jpeg, np.frombuffer(data, dtype="<f4", offset=end).reshape(480, 640), k
 
 
-def measure(depth, k, height, u, v, rx=2, ry=2):
+def load_d435_extrinsics(path: str | Path | None = None) -> tuple[float, float, float]:
+    """Return (cam_x_m, cam_z_m, pitch_deg) in base_link from calibration JSON if available."""
+    candidates = []
+    if path is not None:
+        candidates.append(Path(path))
+    env_path = os.getenv("AGENTVLN_CALIB_JSON")
+    if env_path:
+        candidates.append(Path(env_path))
+    candidates.append(Path("/onboard/hardware_calibration.json"))
+    candidates.append(Path.home() / "agentvln-onboard/hardware_calibration.json")
+    for p in candidates:
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                ext = data["d435i"]["extrinsics_base_link_to_optical"]
+                t = ext["translation_m"]
+                return float(t[0]), float(t[2]), float(ext["pitch_deg"])
+            except (KeyError, TypeError, ValueError, OSError):
+                continue
+    return 0.30, 0.098, -10.4
+
+
+def measure(depth, k, height, u, v, rx=2, ry=2, *, cam_x=0.30, cam_z=0.098, pitch_deg=-10.4):
     """Port of providers.js measureBox. Choose one real sample near the patch median."""
     x0, y0 = max(0, math.ceil(u - rx)), max(0, math.ceil(v - ry))
     patch = depth[y0 : math.floor(v + ry) + 1, x0 : math.floor(u + rx) + 1]
@@ -52,11 +76,11 @@ def measure(depth, k, height, u, v, rx=2, ry=2):
     best = np.argmin(((i - u) / rx) ** 2 + ((j - v) / ry) ** 2 + ((z - median) / 0.05) ** 2)
     x, y, d = int(i[best]), int(j[best]), float(z[best])
     right, down = (x - k["cx"]) * d / k["fx"], (y - k["cy"]) * d / k["fy"]
-    pitch = math.radians(-10.4)
+    pitch = math.radians(pitch_deg)
     c, s = math.cos(pitch), math.sin(pitch)
-    up = 0.098 - c * down + s * d
+    up = cam_z - c * down + s * d
     return dict(
-        forward=0.30 + s * down + c * d,
+        forward=cam_x + s * down + c * d,
         left=-right,
         up=up,
         base_z=up,
@@ -66,7 +90,7 @@ def measure(depth, k, height, u, v, rx=2, ry=2):
     )
 
 
-def sample(depth, k, height, args, ground):
+def sample(depth, k, height, args, ground, *, cam_x=0.30, cam_z=0.098, pitch_deg=-10.4):
     def height_ok(point):
         if not point:
             return False
@@ -75,8 +99,9 @@ def sample(depth, k, height, args, ground):
         # 3D mode (SCAN-Planner): allow upstairs/downstairs targets, reject extreme outliers.
         return -1.5 <= point["height"] <= 2.0
 
+    kw = dict(cam_x=cam_x, cam_z=cam_z, pitch_deg=pitch_deg)
     if "u" in args:
-        point = measure(depth, k, height, args["u"] * 639, args["v"] * 479)
+        point = measure(depth, k, height, args["u"] * 639, args["v"] * 479, **kw)
         return point if height_ok(point) else None
     x, y = args["u0"] * 639, args["v0"] * 479
     w, h = args["u1"] * 639 - x, args["v1"] * 479 - y
@@ -90,7 +115,7 @@ def sample(depth, k, height, args, ground):
             rx, ry = [min(12, int(span * 0.14 + 0.5)) for span in (w, h)]
             if min(rx, ry) < 2:
                 continue
-        point = measure(depth, k, height, x + w * a, y + h * b, rx, ry)
+        point = measure(depth, k, height, x + w * a, y + h * b, rx, ry, **kw)
         if height_ok(point):
             return point
     return None
@@ -183,10 +208,11 @@ class Trial:
 
 
 class Go2:
-    def __init__(self, live=False, planner="mppi", continue_delay_s=0.05):
+    def __init__(self, live=False, planner="mppi", continue_delay_s=0.05, calib_path=None):
         self.mode = "live" if live else "read-only"
         self.planner = planner
         self.continue_delay_s = float(continue_delay_s)
+        self.cam_x, self.cam_z, self.pitch_deg = load_d435_extrinsics(calib_path)
         self.trial = Trial(planner) if live else None
         self.steps = self.serial = 0
         self.bev = None
@@ -320,7 +346,16 @@ class Go2:
             # In SCAN mode, pass full 3D relative coordinates without the flat-ground ±5 cm lock.
             flat_only = call.name != "pixel_depth" and self.planner != "scan"
             body_h = float(d["height"]) if (d and isinstance(d.get("height"), (int, float)) and d["height"] > 0) else 0.30
-            p = sample(self.depth, self.k, body_h, call.args, flat_only)
+            p = sample(
+                self.depth,
+                self.k,
+                body_h,
+                call.args,
+                flat_only,
+                cam_x=self.cam_x,
+                cam_z=self.cam_z,
+                pitch_deg=self.pitch_deg,
+            )
             if not p:
                 return Result.rejected(
                     "Insufficient valid depth or no floor"
