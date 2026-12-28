@@ -183,9 +183,10 @@ class Trial:
 
 
 class Go2:
-    def __init__(self, live=False, planner="mppi"):
+    def __init__(self, live=False, planner="mppi", continue_delay_s=0.05):
         self.mode = "live" if live else "read-only"
         self.planner = planner
+        self.continue_delay_s = float(continue_delay_s)
         self.trial = Trial(planner) if live else None
         self.steps = self.serial = 0
         self.bev = None
@@ -304,10 +305,12 @@ class Go2:
             if not self.trial:
                 return Result.rejected("Read only")
             gate = await self.trial.send("ping")
-            await asyncio.sleep(0.3)
+            if self.continue_delay_s > 0:
+                await asyncio.sleep(self.continue_delay_s)
+            active = gate.get("action") == "nav"
             return Result(
                 dict(
-                    status="continuing",
+                    status="continuing" if active else "idle",
                     action=gate.get("action"),
                     goal=gate.get("goal"),
                     reason=gate.get("reason"),

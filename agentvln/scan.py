@@ -226,10 +226,20 @@ class ScanNavigator:
             q = msg.pose.pose.orientation
             if all(map(math.isfinite, (p.x, p.y, p.z, q.x, q.y, q.z, q.w))):
                 now_mono = time.monotonic()
+                capture_mono = now_mono
+                header = getattr(msg, "header", None)
+                if header is not None and getattr(header, "stamp", None) is not None:
+                    age_s = (node.get_clock().now().nanoseconds - nanos(header.stamp)) / 1e9
+                    if 0.0 <= age_s <= 0.5:
+                        capture_mono = now_mono - age_s
                 with guard:
-                    self.odom_t = now_mono
+                    self.odom_t = capture_mono
                     self.pose_history.append(
-                        (now_mono, (float(p.x), float(p.y), float(p.z)), (float(q.x), float(q.y), float(q.z), float(q.w)))
+                        (
+                            capture_mono,
+                            (float(p.x), float(p.y), float(p.z)),
+                            (float(q.x), float(q.y), float(q.z), float(q.w)),
+                        )
                     )
 
         def on_plan(msg):

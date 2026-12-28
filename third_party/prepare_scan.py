@@ -31,7 +31,7 @@ HASHES = {
     ),
     "robot_bridge/trial.py": (
         "55987fc6a2b8b494b487fb9881e07463e124a4d9fe136b70c2b060149f43a3c0",
-        "a31c94c94ee7424b61130114d86030f115f8af2645f20924cc655967d318509b",
+        "2b633d5f065c002122072c2daf01e9b8c408b7d0cd99023346bea86352e2528b",
     ),
 }
 
@@ -152,13 +152,39 @@ GO2 = {
             from navigation import Navigator""",
         ),
         (
+            "        if not self.level: return '机体倾斜或定位异常'\n"
+            "        if not self.gate.action and not self.idle and now>=self.gate.rest_until: return '机体未静止'\n"
+            "        if now-self.grid>.45: return '雷达过期'\n"
+            "        if now-self.camera>.6: return '前摄过期'\n"
+            "        if self.gate.action=='nav' and (not self.nav or now-self.grid>.35): return '导航地图过期'",
+            "        scan_mode=getattr(self.nav,'planner',None)=='scan'\n"
+            "        if not scan_mode and not self.level: return '机体倾斜或定位异常'\n"
+            "        if not self.gate.action and not self.idle and now>=self.gate.rest_until: return '机体未静止'\n"
+            "        if scan_mode:\n"
+            "            if not self.nav.healthy(now): return 'SCAN感知未就绪'\n"
+            "        else:\n"
+            "            if now-self.grid>.45: return '雷达过期'\n"
+            "        if now-self.camera>.6: return '前摄过期'\n"
+            "        if self.gate.action=='nav' and not scan_mode and (not self.nav or now-self.grid>.35): return '导航地图过期'",
+        ),
+        (
+            "            self.level=(all(map(math.isfinite,self.pose)) and abs(roll)<.25 and abs(pitch)<.25\n"
+            "                        and self.mode in (0,1,2,3))",
+            "            scan_mode=getattr(self.nav,'planner',None)=='scan'\n"
+            "            self.level=(all(map(math.isfinite,self.pose)) and (scan_mode or (abs(roll)<.25 and abs(pitch)<.25))\n"
+            "                        and self.mode in (0,1,2,3))",
+        ),
+        (
             "        next_send=0\n        try:",
             """        if hasattr(self.nav,'attach'):
             self.nav.attach(node,self.guard)
         next_send=0
         try:""",
         ),
-        ("state=dict(map_nav=", "state=dict(planner=getattr(self.nav,'planner','mppi'),map_nav="),
+        (
+            "state=dict(map_nav=",
+            "state=dict(planner=getattr(self.nav,'planner','mppi'),pose=(self.nav.current_pose() if hasattr(self.nav,'current_pose') else None),map_nav=",
+        ),
     ],
 }
 

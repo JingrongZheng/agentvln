@@ -107,8 +107,13 @@ async def check(checkout):
                 command(cmd)
                 # Go2 minimum effective forward speed shaping maps 0.1 -> 0.30 m/s
                 assert nav.step(now + 0.04, bridge.clear)[0] == (0.30, 0.0, 0.0)
-
-                assert nav.step(now + 0.05, [])[0] is None
+                # 2D BEV clear=[] must NOT halt 3D SCAN navigation
+                assert nav.step(now + 0.05, [])[0] == (0.30, 0.0, 0.0)
+                # Stale controller command (>100ms) must halt
+                clock.nanoseconds = 200_000_000
+                assert nav.step(now + 0.06, bridge.clear)[0] is None
+                clock.nanoseconds = 1200
+                # Emergency spline must halt
                 msg = curve()
                 msg.emergency = True
                 receive(msg)
