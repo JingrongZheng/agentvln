@@ -78,13 +78,25 @@ def interaction(turn, visual, latest=False):
     return messages
 
 
+def estimate_tokens(turns: list[Turn], visual: bool) -> int:
+    """Rough token estimate for context budget checks (text chars / 4 + ~800 tokens per image)."""
+    total = 0
+    for turn in turns:
+        total += len(encode(turn.observation.metadata())) // 4
+        total += len(encode(turn.call.args)) // 4
+        total += len(encode(turn.result.data)) // 4
+        if visual:
+            total += 800 * (len(turn.observation.views) + len(turn.result.images))
+    return total
+
+
 class Context:
     """Compress a frozen prefix in parallel with decisions. Never rewrite the live tail."""
 
-    def __init__(self, mode="recent", window=5):
+    def __init__(self, mode="recent", window=5, token_budget=12000):
         if window < 1 or mode not in {"recent", "full", "summary"}:
             raise ValueError("Invalid history policy")
-        self.mode, self.window = mode, window
+        self.mode, self.window, self.token_budget = mode, window, token_budget
         self.through = 0
         self.summary = ""
         self.pending = None
@@ -120,7 +132,10 @@ class Context:
                 self.through, self.summary = await self.pending
                 self.pending = None
                 turns = [t for t in turns if t.index > self.through]
-            if not self.pending and len(turns) >= 2 * self.window:
+            if not self.pending and (
+                len(turns) >= 2 * self.window
+                or (len(turns) > self.window and estimate_tokens(turns, visual) >= self.token_budget)
+            ):
                 prefix = tuple(turns[: -self.window])
                 self.started += 1
                 self.pending = asyncio.create_task(

@@ -54,12 +54,13 @@ def measure(depth, k, height, u, v, rx=2, ry=2):
     right, down = (x - k["cx"]) * d / k["fx"], (y - k["cy"]) * d / k["fy"]
     pitch = math.radians(-10.4)
     c, s = math.cos(pitch), math.sin(pitch)
-    base_z = 0.098 - c * down + s * d
+    up = 0.098 - c * down + s * d
     return dict(
         forward=0.30 + s * down + c * d,
         left=-right,
-        base_z=base_z,
-        height=height + base_z,
+        up=up,
+        base_z=up,
+        height=height + up,
         optical_z_m=d,
         pixel=[x, y],
     )
@@ -188,11 +189,14 @@ class Go2:
         self.trial = Trial(planner) if live else None
         self.steps = self.serial = 0
         self.bev = None
+        self._last_frame_stamp = -math.inf
         self.capabilities = {"map", "pixel_depth"}
         if live:
             self.capabilities.update(("goto_pixel", "goto_region"))
-            # In SCAN mode, disable direct `step` so all motion flows through SCAN-Planner.
-            if planner != "scan":
+            # In SCAN mode, disable direct `step` and expose `continue` to keep in-progress motion.
+            if planner == "scan":
+                self.capabilities.add("continue")
+            else:
                 self.capabilities.add("step")
 
     async def __aenter__(self):
@@ -206,11 +210,18 @@ class Go2:
 
     async def observe(self, four=False):
         if self.planner == "scan":
-            rgb = await self.http.get("/rgbd")
-            stamp = float(rgb.raise_for_status().headers["X-Frame"])
+            # Ensure a strictly newer RGB-D frame on subsequent turns (poll briefly if buffered).
+            deadline = time.monotonic() + 0.5
+            while True:
+                rgb = await self.http.get("/rgbd")
+                stamp = float(rgb.raise_for_status().headers["X-Frame"])
+                if stamp > self._last_frame_stamp or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.05)
             jpeg, self.depth, self.k = decode_rgbd(rgb.content)
             if not 0 <= time.monotonic() - stamp <= 0.6:
                 raise ValueError("Invalid or stale Go2 RGB-D frame. Run on the bridge host.")
+            self._last_frame_stamp = stamp
             # BEV is optional in SCAN mode; do not block navigation if /data is absent or stale.
             d = None
             try:
@@ -231,6 +242,9 @@ class Go2:
                 self.seq = state["seq"]
                 if isinstance(state.get("pose"), dict):
                     pose = state["pose"]
+                goal = motion.get("goal")
+                if isinstance(goal, (list, tuple)) and len(goal) >= 2 and all(k in pose for k in ("x", "y")):
+                    motion["remaining_dist_m"] = round(math.hypot(pose["x"] - goal[0], pose["y"] - goal[1]), 3)
             self.serial += 1
             self.obs = Observation(
                 f"go2-{self.serial}",
@@ -286,6 +300,19 @@ class Go2:
             grid = np.asarray(d["grid"]).reshape(60, 60)[::-1]
             center = (d["center"][0], 60 - d["center"][1])
             return Result(dict(status="ok", source=obs.id), (costmap(grid, center, d["yaw"]),))
+        if call.name == "continue":
+            if not self.trial:
+                return Result.rejected("Read only")
+            gate = await self.trial.send("ping")
+            await asyncio.sleep(0.3)
+            return Result(
+                dict(
+                    status="continuing",
+                    action=gate.get("action"),
+                    goal=gate.get("goal"),
+                    reason=gate.get("reason"),
+                )
+            )
         if call.name != "step":
             # In SCAN mode, pass full 3D relative coordinates without the flat-ground ±5 cm lock.
             flat_only = call.name != "pixel_depth" and self.planner != "scan"
@@ -298,7 +325,7 @@ class Go2:
                     else "Insufficient valid depth"
                 )
             if call.name == "pixel_depth":
-                return Result(dict(status="ok", frame="body forward/left/base_z/height, metres", **p))
+                return Result(dict(status="ok", frame="ego forward/left/up, metres", **p))
             if p["forward"] <= 0 or not 0.35 <= math.hypot(p["forward"], p["left"]) <= 2.8:
                 return Result.rejected("Choose target 0.35 to 2.8 m ahead")
             cmd = "nav"
@@ -306,6 +333,7 @@ class Go2:
                 frame=obs.timestamp,
                 forward=p["forward"],
                 left=p["left"],
+                up=p["up"],
                 base_z=p["base_z"],
                 height=p["height"],
             )
@@ -315,7 +343,9 @@ class Go2:
         if not self.trial:
             return Result.rejected("Read only")
         gate = await self.trial.send("ping")
-        if not 0 <= time.monotonic() - obs.timestamp <= (1.5 if cmd == "nav" else 0.6):
+        # SCAN binds pixels to capture-time 6-DoF pose in odom, so static goals tolerate VLM latency.
+        max_age = 8.0 if (cmd == "nav" and self.planner == "scan") else (1.5 if cmd == "nav" else 0.6)
+        if not 0 <= time.monotonic() - obs.timestamp <= max_age:
             return Result.rejected("Frame expired")
         if (
             gate["seq"] != self.seq

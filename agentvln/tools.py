@@ -43,6 +43,10 @@ DEFINITIONS = {
             seconds={"type": "number", "minimum": 0.1, "maximum": 5},
         ),
         function(
+            "continue",
+            "Keep the current in-progress navigation goal running without halting, then observe again.",
+        ),
+        function(
             "observe4", "Request four simultaneous RGB views for the next decision. No motion."
         ),
         function(

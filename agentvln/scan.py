@@ -203,11 +203,13 @@ class ScanNavigator:
         self.route = ScanRoute()
         self.sensor_t = -math.inf
         self.odom_t = -math.inf
-        self.pose_history: deque[tuple[float, tuple[float, float, float], tuple[float, float, float, float]]] = deque(maxlen=128)
+        # Store ~20-50s of 6-DoF Point-LIO poses for asynchronous VLM frame binding.
+        self.pose_history: deque[tuple[float, tuple[float, float, float], tuple[float, float, float, float]]] = deque(maxlen=1000)
         self.goal = None
         self.goal_3d = None
         self.command = None
         self.pub = None
+        self.tracker = None
 
     def attach(self, node, guard):
         from nav_msgs.msg import Odometry, Path
@@ -253,8 +255,27 @@ class ScanNavigator:
         node.create_subscription(Bspline, NS + "planning/bspline", on_plan, 5)
         node.create_subscription(Header, NS + "cloud_ready", on_sensor, 1)
 
+    def observe(self, d, now):
+        """Compatibility hook for trial.py; SCAN uses Point-LIO odom/cloud instead of BEV."""
+
     def update(self, *args, **kwargs):
         """No-op for legacy BEV grid updates; SCAN consumes Point-LIO directly."""
+
+    def healthy(self, now: float) -> bool:
+        return (
+            self.pub is not None
+            and now - self.sensor_t <= 0.35
+            and now - self.odom_t <= 0.35
+            and self.pub.get_subscription_count() == 1
+            and self.node.count_publishers(NS + "initial_path") == 1
+        )
+
+    def current_pose(self) -> dict | None:
+        if not self.pose_history:
+            return None
+        _, (x, y, z), (qx, qy, qz, qw) = self.pose_history[-1]
+        yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+        return {"x": round(x, 4), "y": round(y, 4), "z": round(z, 4), "yaw": round(yaw, 4)}
 
     def reset(self):
         self.goal = None
@@ -267,10 +288,35 @@ class ScanNavigator:
             return None
         if frame_t is None:
             return self.pose_history[-1]
-        best = min(self.pose_history, key=lambda item: abs(item[0] - frame_t))
-        if abs(best[0] - frame_t) > 0.5:
+        best_idx = min(range(len(self.pose_history)), key=lambda i: abs(self.pose_history[i][0] - frame_t))
+        t_best, p_best, q_best = self.pose_history[best_idx]
+        if abs(t_best - frame_t) > 0.15:
             return None
-        return best
+        # Linearly interpolate position when straddling frame_t for tighter time alignment.
+        other_idx = best_idx - 1 if (frame_t < t_best and best_idx > 0) else (
+            best_idx + 1 if (frame_t > t_best and best_idx + 1 < len(self.pose_history)) else None
+        )
+        if other_idx is not None:
+            t_o, p_o, q_o = self.pose_history[other_idx]
+            dt = t_o - t_best
+            if 1e-6 < abs(dt) <= 0.15:
+                alpha = (frame_t - t_best) / dt
+                if 0.0 <= alpha <= 1.0:
+                    p_interp = tuple(p_best[k] + alpha * (p_o[k] - p_best[k]) for k in range(3))
+                    # Shortest-arc normalized quaternion interpolation (NLERP)
+                    dot = sum(q_best[k] * q_o[k] for k in range(4))
+                    sign = -1.0 if dot < 0.0 else 1.0
+                    q_raw = tuple((1.0 - alpha) * q_best[k] + alpha * sign * q_o[k] for k in range(4))
+                    q_norm = math.sqrt(sum(v * v for v in q_raw))
+                    q_interp = tuple(v / q_norm for v in q_raw) if q_norm > 1e-9 else q_best
+                    return (frame_t, p_interp, q_interp)
+        return (t_best, p_best, q_best)
+
+    def _arrived(self, pose_xyz, goal_3d) -> bool:
+        """Compare base_link pose against ground goal_3d + body_height."""
+        xy_dist = math.hypot(pose_xyz[0] - goal_3d[0], pose_xyz[1] - goal_3d[1])
+        z_err = abs((pose_xyz[2] - self.body_height) - goal_3d[2])
+        return xy_dist <= 0.20 and z_err <= 0.25
 
     def submit(self, packet, now):
         if (
@@ -288,7 +334,12 @@ class ScanNavigator:
         try:
             forward = float(packet["forward"])
             left = float(packet["left"])
-            base_z = float(packet["base_z"]) if "base_z" in packet else float(packet.get("height", 0.0)) - self.body_height
+            if "up" in packet:
+                base_z = float(packet["up"])
+            elif "base_z" in packet:
+                base_z = float(packet["base_z"])
+            else:
+                base_z = float(packet.get("height", 0.0)) - self.body_height
             frame_t = float(packet["frame"]) if "frame" in packet else None
         except (KeyError, TypeError, ValueError):
             return "Invalid 3D target packet"
@@ -306,6 +357,10 @@ class ScanNavigator:
             goal_3d = goal_in_odom_6dof(pose_xyz, quat_xyzw, (forward, left, base_z))
         except ValueError as exc:
             return str(exc)
+
+        _, cur_xyz, _ = self.pose_history[-1]
+        if self._arrived(cur_xyz, goal_3d):
+            return "目标已到达"
 
         self.goal = [round(goal_3d[0], 3), round(goal_3d[1], 3), round(goal_3d[2], 3)]
         self.goal_3d = goal_3d
@@ -332,7 +387,7 @@ class ScanNavigator:
         if not self.pose_history:
             return None, "Odometry unavailable"
         _, pose_xyz, _ = self.pose_history[-1]
-        if self.goal_3d is not None and math.dist(pose_xyz, self.goal_3d) <= 0.20:
+        if self.goal_3d is not None and self._arrived(pose_xyz, self.goal_3d):
             return None, "已到达目标"
         try:
             curve = self.route.check(now, pose_xyz)

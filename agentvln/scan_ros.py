@@ -111,15 +111,17 @@ def sensors_pointlio(node, odom_topic="/odom", cloud_topic="/cloud_registered"):
     def on_odom(msg):
         stamp = nanos(msg.header.stamp)
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        # Strictly require calibrated body_odometry.py output (odom -> base_link);
+        # never silently rename raw IMU or LiDAR frames.
         if (
-            all(map(math.isfinite, (p.x, p.y, p.z, q.x, q.y, q.z, q.w)))
+            msg.header.frame_id == "odom"
+            and msg.child_frame_id == "base_link"
+            and all(map(math.isfinite, (p.x, p.y, p.z, q.x, q.y, q.z, q.w)))
             and abs(math.hypot(q.x, q.y, q.z, q.w) - 1.0) < 0.02
             and fresh(stamp)
             and (not poses or stamp > poses[-1][0])
         ):
             poses.append((stamp, msg.pose.pose))
-            msg.header.frame_id = "odom"
-            msg.child_frame_id = "base_link"
             odom_pub.publish(msg)
 
             # Publish distinct L2 sensor_pose for SCAN raycasting & local map updates

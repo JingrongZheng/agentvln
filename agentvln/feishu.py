@@ -307,6 +307,9 @@ class FeishuAgentBridge:
         self.enqueue_reply(message_id, f"开始执行：{instruction}")
 
         async def send_help(msg: str):
+            # Drain prior progress messages first so Feishu chat stays strictly ordered.
+            if self._send_queue is not None:
+                await self._send_queue.join()
             await asyncio.to_thread(self.reply, message_id, f"[求助] {msg}")
 
         try:

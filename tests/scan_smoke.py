@@ -38,7 +38,7 @@ async def check(checkout):
     modules = {
         "scan_planner_msgs.msg": Obj(Bspline=curve, TrackedCommand=Obj),
         "geometry_msgs.msg": Obj(PoseStamped=pose),
-        "nav_msgs.msg": Obj(Path=lambda: Obj(poses=[], header=Obj())),
+        "nav_msgs.msg": Obj(Odometry=Obj, Path=lambda: Obj(poses=[], header=Obj())),
         "std_msgs.msg": Obj(Header=Obj),
     }
     app = web.Application()
@@ -50,9 +50,21 @@ async def check(checkout):
 
         with patch.dict(sys.modules, modules), patch("agentvln.backends.go2.connect", local):
             nav.attach(node, bridge.guard)
-            command, receive, ready = [c.args[2] for c in node.create_subscription.call_args_list]
+            odom_cb, command, receive, ready = [
+                c.args[2] for c in node.create_subscription.call_args_list
+            ]
             now = time.monotonic()
             bridge.state = bridge.camera = bridge.grid = bridge.worker = bridge.services = now
+            odom_cb(
+                Obj(
+                    pose=Obj(
+                        pose=Obj(
+                            position=Obj(x=0.0, y=0.0, z=0.3),
+                            orientation=Obj(x=0.0, y=0.0, z=0.0, w=1.0),
+                        )
+                    )
+                )
+            )
             nav.observe(
                 dict(
                     x=0.0,
@@ -70,10 +82,16 @@ async def check(checkout):
             client = Trial("scan")
             try:
                 await client.start()
-                reply = await client.send("nav", frame=now, forward=1.0, left=0.0, height=0.0)
+                reply = await client.send(
+                    "nav", frame=now, forward=1.0, left=0.0, base_z=-0.3, height=0.0
+                )
                 assert reply["action"] == "nav", reply
                 target = pub.publish.call_args.args[0].poses[-1].pose.position
-                assert (target.x, target.y, target.z) == (1.0, 0.0, 0.0)
+                assert (round(target.x, 3), round(target.y, 3), round(target.z, 3)) == (
+                    1.0,
+                    0.0,
+                    0.0,
+                )
                 assert nav.step(now + 0.01, bridge.clear)[0] == (0.0, 0.0, 0.0)
                 assert nav.tracker is None
                 receive(curve())
@@ -87,7 +105,8 @@ async def check(checkout):
                 assert nav.step(now + 0.03, bridge.clear)[0] == (0, 0, 0)
                 cmd.request_stamp = stamp(1000)
                 command(cmd)
-                assert nav.step(now + 0.04, bridge.clear)[0] == (0.1, 0.0, 0.0)
+                # Go2 minimum effective forward speed shaping maps 0.1 -> 0.30 m/s
+                assert nav.step(now + 0.04, bridge.clear)[0] == (0.30, 0.0, 0.0)
 
                 assert nav.step(now + 0.05, [])[0] is None
                 msg = curve()

@@ -94,8 +94,21 @@ class ScanTests(unittest.IsolatedAsyncioTestCase):
         nav = ScanNavigator()
         self.assertEqual(nav.planner, "scan")
         self.assertEqual(type(nav).__mro__, (ScanNavigator, object))
+        # trial.py calls nav.observe(d, now)
+        nav.observe({}, 1.0)
+        # 3D arrival: base_link at z=0.30 directly above ground goal z=0.00 must count as arrived!
+        self.assertTrue(nav._arrived((1.0, 0.0, 0.30), (1.0, 0.0, 0.0)))
+        self.assertFalse(nav._arrived((1.0, 0.0, 0.30), (1.5, 0.0, 0.0)))
+        # Tight pose-frame interpolation & 0.15s tolerance
+        nav.pose_history.append((10.0, (0.0, 0.0, 0.3), (0.0, 0.0, 0.0, 1.0)))
+        nav.pose_history.append((10.1, (0.1, 0.0, 0.3), (0.0, 0.0, 0.0, 1.0)))
+        matched = nav._pose_at(10.05)
+        self.assertIsNotNone(matched)
+        self.assertAlmostEqual(matched[1][0], 0.05, places=5)
+        self.assertIsNone(nav._pose_at(10.5))
         env = Go2(live=True, planner="scan")
         self.assertNotIn("step", env.capabilities)
+        self.assertIn("continue", env.capabilities)
         self.assertIn("goto_pixel", env.capabilities)
 
     def test_shape_velocity_go2_effective_bounds(self):
