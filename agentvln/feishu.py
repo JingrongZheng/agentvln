@@ -18,8 +18,9 @@ import httpx
 
 from .backends.go2 import Go2
 from .backends.sim import SkyDive
+from .burst import add_burst_options, make_context
 from .contracts import Task
-from .history import Context, Memory, Trace
+from .history import Memory, Trace
 from .model import Chat
 from .runtime import run
 from .tools import DEFINITIONS, Tools, register_help
@@ -342,7 +343,8 @@ def parse(argv=None):
     parser.add_argument("--realtime", action="store_true", help="Advance SkyDive during inference")
     parser.add_argument("--out", type=Path, default=Path("runs/feishu"))
     parser.add_argument("--memory", choices=["visual", "text", "last"], default="visual")
-    parser.add_argument("--context", choices=["full", "recent", "summary"], default="summary")
+    parser.add_argument("--context", choices=["full", "recent", "summary", "burst"], default="summary")
+    add_burst_options(parser)
     parser.add_argument("--window", type=int, default=5)
     parser.add_argument(
         "--disable", action="append", choices=sorted(DEFINITIONS.keys() - {"stop"}), default=[]
@@ -430,7 +432,7 @@ async def serve(args):
                     model,
                     tools,
                     Memory(args.memory),
-                    Context(args.context, args.window),
+                    make_context(args),
                     Trace(run_dir, on_event=observer),
                     args.max_turns,
                     args.max_steps,

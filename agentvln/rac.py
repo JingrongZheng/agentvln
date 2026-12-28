@@ -12,9 +12,10 @@ from pathlib import Path
 import httpx
 
 from .backends.rac import RacDirect
+from .burst import add_burst_options, make_context
 from .contracts import Task
 from .event_monitor import EventMonitor, OneJev
-from .history import Context, Memory, Trace
+from .history import Memory, Trace
 from .model import Chat
 from .runtime import run
 from .tools import Tools
@@ -97,7 +98,7 @@ async def episode(args, briefing):
             Chat(main, args.model),
             Tools(env, wait_tool=monitor),
             Memory(),
-            Context(),
+            make_context(args),
             trace,
             max_steps=budget,
             max_turns=budget,
@@ -110,11 +111,25 @@ def main():
     parser.add_argument("--arm", choices=list("ABCD"), required=True)
     parser.add_argument("--out", type=Path, default=Path("runs/rac/traces"))
     parser.add_argument("--model", default=os.getenv("AGENTVLN_MODEL"))
+    parser.add_argument("--context", choices=["recent", "burst"], default="recent")
+    parser.set_defaults(window=5)
+    add_burst_options(parser)
     args = parser.parse_args()
     if not args.model:
         parser.error("Set AGENTVLN_MODEL or --model")
     if args.action == "config":
-        print(json.dumps(configuration(args.arm, args.out, args.model), indent=2))
+        config = configuration(args.arm, args.out, args.model)
+        if args.context == "burst":
+            config["command"].extend(["--context", "burst"])
+            for key in (
+                "burst_steps",
+                "fast_bytes",
+                "fast_tokens",
+                "reflect_bytes",
+                "reflect_tokens",
+            ):
+                config["command"].extend(["--" + key.replace("_", "-"), str(getattr(args, key))])
+        print(json.dumps(config, indent=2))
     else:
         print(json.dumps(asyncio.run(episode(args, sys.stdin.read()))))
 

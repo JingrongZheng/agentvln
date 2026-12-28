@@ -12,8 +12,9 @@ from .backends.go2 import Go2
 from .backends.habitat import Habitat
 from .backends.sim import SkyDive
 from .benchmark import aggregate, episodes
+from .burst import add_burst_options, make_context
 from .contracts import Call, Picture, Task, encode
-from .history import Context, Memory, Trace
+from .history import Memory, Trace
 from .model import Chat
 from .runtime import run
 from .tools import DEFINITIONS, Tools
@@ -23,6 +24,15 @@ def demo_stream(request):
     """Deterministic SSE fixture. It only sees the same chat request as a remote VLM."""
     body = json.loads(request.content)
     content = body["messages"][-1]["content"][0]["text"]
+    if content.startswith("REVIEW "):
+        review = json.loads(content.removeprefix("REVIEW "))
+        done = review["trigger"] == "stop"
+        return demo_reply("review_burst", dict(
+            task_completed=done, should_continue=not done,
+            next_action_plan="" if done else "Check progress toward the destination.",
+            updated_memory_summary="Navigation goal submitted. Verify arrival.",
+            retained_frame_ids=[] if done else [review["latest"]["observation_id"]],
+        ), review["latest"]["observation_id"])
     obs = json.loads(content.removeprefix("CURRENT "))
     frame = obs["observation_id"]
     pixel = dict(source=frame, view="front", u=0.5, v=0.90)
@@ -34,6 +44,10 @@ def demo_stream(request):
         name, args = "map", {}
     else:
         name, args = "stop", {}
+    return demo_reply(name, args, frame)
+
+
+def demo_reply(name, args, frame):
     head = {
         "index": 0,
         "id": "call_" + frame,
@@ -58,6 +72,9 @@ def parse(argv=None):
     parser = argparse.ArgumentParser(prog="agentvln")
     cmd = parser.add_subparsers(dest="command", required=True)
     demo = cmd.add_parser("demo", help="Go2 simulator with offline streamed function calls")
+    demo.add_argument("--context", choices=["recent", "burst"], default="recent")
+    demo.set_defaults(window=5)
+    add_burst_options(demo)
     probe = cmd.add_parser("probe", help="Capture one Go2 RGB and BEV, no VLM or control socket")
     single = cmd.add_parser("run", help="Run one navigation task")
     single.add_argument("instruction")
@@ -82,7 +99,8 @@ def parse(argv=None):
         )
     for sub in (single, bench):
         sub.add_argument("--memory", choices=["visual", "text", "last"], default="visual")
-        sub.add_argument("--context", choices=["full", "recent", "summary"], default="summary")
+        sub.add_argument("--context", choices=["full", "recent", "summary", "burst"], default="summary")
+        add_burst_options(sub)
         sub.add_argument("--window", type=positive, default=5)
         sub.add_argument(
             "--disable", action="append", choices=sorted(DEFINITIONS.keys() - {"stop"}), default=[]
@@ -108,7 +126,7 @@ async def episode(args, task, model, env, directory):
         model,
         Tools(env, args.disable),
         Memory(args.memory),
-        Context(args.context, args.window),
+        make_context(args),
         Trace(directory),
         args.max_turns,
         args.max_steps,
@@ -173,7 +191,7 @@ async def dispatch(args):
                 Chat(client, "scripted-sse"),
                 Tools(env),
                 Memory(),
-                Context(),
+                make_context(args),
                 Trace(args.out),
                 max_turns=10,
             )

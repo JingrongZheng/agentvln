@@ -66,6 +66,23 @@ Current observation ┘      ↑                          │        │
 
 坐标从左上角开始，以图像宽高归一化至 [0,1]，换算到像素为 `(u*(W-1),v*(H-1))`。只有当前观测中存在的视角可用于选点。历史画面、地图和用户参考图均不提供可执行的新坐标。`observe4` 让下一轮显示同一位姿下的 front、right、back、left。地图为已观测的 6 m × 6 m 局部区域，+Y 朝上。角度为弧度，从 +X 逆时针增加。
 
+## Fast 周期与 Reflect 压缩
+
+`--context burst` 启用 [BurstContext](agentvln/burst.py)，搭配默认的 `--memory visual`。run、bench、飞书、RAC 和 demo 都可显式选择。旧入口的默认行为保持不变。离线演示使用真实本地模拟器和脚本化 SSE 回复，无需 API 密钥。
+
+```bash
+python -m agentvln demo --context burst --burst-steps 2
+python -m unittest tests.test_burst
+```
+
+每个周期从原任务、上次摘要与计划、选留图开始。连续 Fast 只在既有消息后追加调用、工具反馈和观测。最后一条 CURRENT 才能选点。每次 HTTP 仍会重发周期内的全部图片。完整交互留在 Memory 和 trace。此模式不启动旧的后台摘要，忽略 `--window`。
+
+- 默认 `--burst-steps 12`。主动 escalate、动作被拒、相同位姿下的短循环、候选 stop 或下一次 Fast 将超预算均可提前复核。wait 与 continue 不触发重复动作检测。Fast 消耗总轮次，Reflect 只计入复核请求与用量。到总轮次上限时仅允许完成最后一次 stop 核验。
+- 默认 `--fast-bytes 524288 --fast-tokens 16384 --reflect-bytes 2097152 --reflect-tokens 32768`。字节数按最终 JSON 实测，Token 按每张图 900 加其余每 3 字节约 1 个估算。配置是实验起点，不能保证端点实际 token 数或延迟。Reflect 超限先剥离早期图像，保留文字和最新观测。新周期首轮可按优先级丢掉可选留图。必要输入仍超限则以 context_overflow 退出。
+- Reflect 仅可调用 review_burst，返回完成或继续标志、计划、合并摘要及最多 3 个可见观测 ID。校验通过后才替换前缀，继续时重新观测。普通复核保持运动，stop 提案先暂停，核验通过后才向需要显式 STOP 的后端提交。模型返回非法复核结果会中止任务。
+- 官方 api.deepseek.com 显式设置 thinking disabled / enabled，其他兼容端点沿用服务端推理配置。需自行确认端点支持图像和强制工具调用。稳定消息前缀不保证云端缓存命中。
+- 检查 events.jsonl 中的 request、reflect_request、reflect_result。burst 为周期编号，trigger 为原因，body_bytes 为实际 JSON 字节数，frames 为观测 ID。summary_requests 在该模式下统计 Reflect 次数。演示脚本不测云端性能。
+
 ## 三组消融
 
 | 组件 | 参数 | 影响 |
@@ -74,7 +91,7 @@ Current observation ┘      ↑                          │        │
 | [Memory](agentvln/history.py) | `--memory visual / text / last` | 完整视觉历史、仅文字历史并保留最新工具图、仅上一次完整交互 |
 | [Context](agentvln/history.py) | `--context recent / full / summary` | 最近 K 轮、全部记忆、后台压缩前缀并保留新交互 |
 
-默认 `visual + recent`，K 由 `--window` 指定，默认 5。`summary` 在未压缩历史达到 2K 轮时冻结较早的完整交互，同一个 VLM 在后台生成摘要，保留最近 K 轮。摘要完成后按轮次边界切换，压缩期间新增的交互原样保留。未压缩历史达到 3K 轮时等待摘要完成。阈值按轮数计算，长路径的中间图可能使上下文提前超出模型容量。`last` 模式不会发起摘要请求。
+run、bench 和飞书默认 `visual + summary`，K 由 `--window` 指定，默认 5。`summary` 在未压缩历史达到 2K 轮时冻结较早的完整交互，同一个 VLM 在后台生成摘要，保留最近 K 轮。摘要完成后按轮次边界切换，压缩期间新增的交互原样保留。未压缩历史达到 3K 轮时等待摘要完成。阈值按轮数计算，长路径的中间图可能使上下文提前超出模型容量。`last` 模式不会发起摘要请求。
 
 工具扩展使用 `Tools.register(schema, async_handler)`，处理函数接收 `Call` 和当前 `Observation`，返回 `Result`。按后端注册即可，无需改决策循环。示例见 [测试](tests/test_agent.py)。当前没有引入 Skill 层或模型供应商插件。
 

@@ -28,7 +28,7 @@ class Chat:
         self.client = client
         self.model = model
 
-    async def decide(self, messages: list, tools: list) -> Call:
+    def payload(self, messages, tools, phase=None):
         body = dict(
             model=self.model,
             messages=messages,
@@ -38,11 +38,24 @@ class Chat:
             stream=True,
             stream_options={"include_usage": True},
         )
+        if phase and self.client.base_url.host == "api.deepseek.com":
+            body["thinking"] = {"type": "enabled" if phase == "reflect" else "disabled"}
+        return json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+    async def decide(self, messages: list, tools: list) -> Call:
+        return await self.send(self.payload(messages, tools))
+
+    async def send(self, payload: bytes) -> Call:
         start = time.monotonic()
         first = finish = None
         usage = {}
         name = identifier = args = ""
-        async with self.client.stream("POST", "chat/completions", json=body) as response:
+        async with self.client.stream(
+            "POST",
+            "chat/completions",
+            content=payload,
+            headers={"Content-Type": "application/json"},
+        ) as response:
             response.raise_for_status()
             async for line in response.aiter_lines():
                 if not line.startswith("data:"):
