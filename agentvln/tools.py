@@ -127,12 +127,30 @@ class Tools:
             return await self.env.execute(call, obs)
         if name == "goto_region" and not (args["u0"] < args["u1"] and args["v0"] < args["v1"]):
             return Result.rejected("Invalid rectangle")
-        if name in {"stop", "wait"}:
+        if name == "stop":
             await self.env.halt()
-            if name == "stop":
-                return Result({"status": "stopped"})
+            return Result({"status": "stopped"})
+        if name == "wait":
+            await getattr(self.env, "prepare_wait", self.env.halt)()
             await asyncio.sleep(args["seconds"])
             return Result({"status": "waited"})
         if name == "observe4":
             return Result({"status": "observe4_requested"})
         return await self.env.execute(call, obs)
+
+
+def register_help(tools: Tools, reply_text):
+    """Bind a trusted async reply callback for the current Feishu conversation."""
+    schema = function(
+        "call_for_help",
+        "Stop and request human help by text. Verify visually before proceeding.",
+        message={"type": "string", "minLength": 1, "maxLength": 300, "pattern": r"\S"},
+    )
+
+    async def request_help(call, obs):
+        # Never let the model choose a chat, recipient or transport.
+        await tools.env.halt()
+        await reply_text(call.args["message"].strip())
+        return Result({"status": "help_requested"})
+
+    tools.register(schema, request_help)

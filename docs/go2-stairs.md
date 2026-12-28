@@ -1,6 +1,6 @@
 # Go2 上下楼梯观察备忘
 
-**状态：留待真机阶段。** 保留现有平地控制与安全检查。当前 Habitat-Sim 沿 NavMesh 更新位姿，能够评估选路和停止决策，无法验证机身净空、足端接触或步态稳定性。
+**当前只固定了第三方版本，未接管 Go2 运动。** 保留现有平地控制与安全检查。当前 Habitat-Sim 沿 NavMesh 更新位姿，能够评估选路和停止决策，无法验证机身净空、足端接触或步态稳定性。
 
 ## 真机观察
 
@@ -15,3 +15,17 @@ SCAN-Planner 社区 ROS 2 分支的 [Mode 3](https://github.com/wuyi2121/SCAN-Pl
 1. 优先回放同一楼梯的双向记录，分别标注入口、梯段、出口和转折平台。同步点云、机身六自由度位姿、速度、接触状态（如有）与规划器判定。
 2. 在同一坐标系中估计机身前、中、后部与台阶的最小净空，按方向和阶段比较分布。对照独立标注，分别统计误判阻塞和漏判碰撞风险。
 3. 先复现固定高度基线，再离线比较姿态修正和分方向高度补偿。保留落差、倾斜及接管保护，不凭规划通过率提高就放宽保护。
+
+
+## SCAN-Planner 第三方接入边界
+
+[上游说明](https://github.com/wuyi2121/SCAN-Planner/tree/main)提到 Go2 多层关键点导航与爬楼高度调节。这里采用 [ROS 2 Humble 社区移植](https://github.com/wuyi2121/SCAN-Planner/tree/d0b921c9b05a6d291d144d60882b2e0e88d2c0e0)。从 AgentVLN 根目录用 vcstool 取到独立工作区，再进入 `~/scan_ws/SCAN-Planner` 按上游 README 构建。此命令只取源码。
+
+```bash
+mkdir -p ~/scan_ws
+vcs import ~/scan_ws < third_party/scan-planner.repos
+```
+
+1. 先用离线记录的上下行路径分别检查规划。Mode 3 的 `initial_path` 接收 `nav_msgs/msg/Path`，节点对每个路径点的 z 加一次 `grid_map.body_height`。避免把已经加过机身高度的轨迹再加一次。核对路径与里程计的坐标系、时间和传感器外参。
+2. 规划需要带高度的路径和三维感知输入。现有 RGB-D 目标筛选保留 ±5 cm 平地门限，二维 BEV 无法提供逐级高度。后续需单独对接三维目标和传感器，不直接放宽平地门限。
+3. 先只观测 `planning/bspline` 和 `planning/go2_execution_frozen`。后续执行需通过同一个运动仲裁器，保留独占控制、急停、接管和失联停车。不可并行启动两个向机器人写速度的控制器。上下行分别核验姿态、净空和落脚稳定性。

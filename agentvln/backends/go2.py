@@ -266,6 +266,12 @@ class Go2:
             dict(status="accepted", goal_xy=ack.get("goal"), replaced=bool(gate["action"]))
         )
 
+    async def prepare_wait(self):
+        # go2-v4 restarts its 500 ms rest on every halt, even when idle.
+        # Query the current lease instead of using the pre-inference observation.
+        if self.trial and (await self.trial.send("ping"))["action"] is not None:
+            await self.halt()
+
     async def halt(self):
         if self.trial and self.trial.pump:
             gate = await self.trial.send("halt")

@@ -128,3 +128,18 @@ python -m tests.bridge_smoke ../Go2-SkyDive
 ```
 
 当前验证尚未覆盖外部 VLM、真实 MP3D 场景或真机运动。
+
+### Go2 等待与人工协助
+
+Go2 的固定等待先用受租约校验的 ping 检查动作。桥端空闲时不重复发 halt，避免把原有 500 ms 静置期重新计时。仍有动作时照常停车。显式 stop 和退出清理仍走停车路径。
+
+已有飞书程序可在构造本轮 Tools 后、调用 run 前注册文字求助。传入的异步函数应绑定本次会话，仅发送纯文本，失败时抛出异常。默认 CLI 和 benchmark 不注册此工具。
+
+```python
+from agentvln.tools import Tools, register_help
+
+tools = Tools(go2)
+register_help(tools, reply_text)  # await reply_text(message) 回复当前飞书会话
+```
+
+求助时先停车，回执只表示已请求协助。继续通行前需观察环境。未启用 TTS。SCAN-Planner 版本与楼梯接入条件见[真机说明](docs/go2-stairs.md)，当前仍由 MPPI 执行。

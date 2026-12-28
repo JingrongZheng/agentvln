@@ -150,6 +150,21 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                     result.data["status"], "accepted" if mode == "valid" else "rejected"
                 )
 
+    async def test_wait_does_not_extend_rest_or_skip_active_halt(self):
+        env = Go2(live=True)
+        env.trial = AsyncMock()
+        env.trial.send.side_effect = [
+            state(), state(resting=True), state(action="nav"), state(resting=True), state()
+        ]
+        tools = Tools(env)
+        for _ in range(3):
+            await tools.run(Call("wait", {"seconds": 0.1}, "w"), None)
+        await tools.run(Call("stop", {}, "s"), None)
+        self.assertEqual(
+            [c.args[0] for c in env.trial.send.await_args_list],
+            ["ping", "ping", "ping", "halt", "halt"],
+        )
+
     async def test_no_arm_on_takeover_or_invalid_state(self):
         for failure in [
             dict(takeover=True),
