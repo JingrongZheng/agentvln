@@ -22,6 +22,7 @@ from .burst import add_burst_options, make_context
 from .contracts import Task
 from .history import Memory, Trace
 from .model import Chat
+from .program_config import add_program_options, configure_program, program_for
 from .runtime import run
 from .tools import DEFINITIONS, Tools, register_help
 
@@ -72,6 +73,8 @@ class FeishuSettings:
 
 
 def format_action(name: str, args: dict) -> str:
+    if name == "run_nav" and isinstance(args.get("steps"), list):
+        return f"本地导航程序（{len(args['steps'])} 条指令）"
     if name in ("goto_pixel", "pixel_depth"):
         view = args.get("view", "front")
         u, v = args.get("u"), args.get("v")
@@ -96,6 +99,17 @@ def format_turn(index: int, req_data: dict, dec_data: dict, res_data: dict) -> s
     outcome = f"{status}: {reason}" if reason else str(status)
 
     parts = [f"[T{index}] {action} -> {outcome}"]
+    if dec_data.get("name") == "run_nav":
+        for item in result.get("executed", []):
+            if "event" in item:
+                verdict = "否" if item["event"] == "else" else "是"
+                parts.append(f"{item['condition']} → {verdict}")
+            elif "through" in item:
+                parts.append(f"穿越 {item['through']} {item['status']}")
+            elif "turn" in item:
+                parts.append(f"转向 {item['turn']}° {item['status']}")
+            elif "point" in item:
+                parts.append(f"{item['point']} {item['status']}")
     elapsed = dec_data.get("elapsed_ms")
     if isinstance(elapsed, (int, float)):
         parts.append(f"{int(round(elapsed))}ms")
@@ -343,7 +357,8 @@ def parse(argv=None):
     parser.add_argument("--realtime", action="store_true", help="Advance SkyDive during inference")
     parser.add_argument("--out", type=Path, default=Path("runs/feishu"))
     parser.add_argument("--memory", choices=["visual", "text", "last"], default="visual")
-    parser.add_argument("--context", choices=["full", "recent", "summary", "burst"], default="summary")
+    parser.add_argument("--context", choices=["full", "recent", "summary", "event", "burst"])
+    add_program_options(parser)
     add_burst_options(parser)
     parser.add_argument("--window", type=int, default=5)
     parser.add_argument(
@@ -353,6 +368,7 @@ def parse(argv=None):
     parser.add_argument("--max-steps", type=int, default=500)
     parser.add_argument("--timeout", type=int, default=60)
     args = parser.parse_args(argv)
+    configure_program(parser, args)
     if args.planner == "scan" and not (args.live and args.backend == "go2"):
         parser.error("--planner scan requires --backend go2 --live")
     if args.live and args.backend != "go2":
@@ -424,7 +440,7 @@ async def serve(args):
                 if args.backend == "go2"
                 else SkyDive(args.realtime)
             )
-            async with backend as env:
+            async with backend as env, program_for(args) as program:
                 tools = Tools(env, args.disable)
                 register_help(tools, send_help)
                 result = await run(
@@ -437,6 +453,7 @@ async def serve(args):
                     args.max_turns,
                     args.max_steps,
                     args.timeout,
+                    program=program,
                 )
                 result["trace"] = str(run_dir)
                 return result

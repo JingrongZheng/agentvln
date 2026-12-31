@@ -1,8 +1,8 @@
 """Standalone 3D SCAN-Planner Mode 3 adapter for Go2 (no legacy Navigator or 2D BEV gating)."""
 
-from collections import deque
 import math
 import time
+from collections import deque
 
 import numpy as np
 
@@ -368,9 +368,16 @@ class ScanNavigator:
         except ValueError as exc:
             return str(exc)
 
-        _, cur_xyz, _ = self.pose_history[-1]
+        _, cur_xyz, cur_q = self.pose_history[-1]
         if self._arrived(cur_xyz, goal_3d):
             return "目标已到达"
+        if packet.get("program"):
+            # Recheck a delayed branch relative to the robot now, without moving the target.
+            relative = quat_to_matrix(*cur_q).T @ (np.asarray(goal_3d) - cur_xyz)
+            if relative[0] <= 0 or not 0.35 <= math.hypot(*relative[:2]) <= 2.8:
+                return "Program target no longer in range"
+            if not -1.8 <= relative[2] <= 1.8:
+                return "Program target height no longer in range"
 
         self.goal = [round(goal_3d[0], 3), round(goal_3d[1], 3), round(goal_3d[2], 3)]
         self.goal_3d = goal_3d

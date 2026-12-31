@@ -16,6 +16,7 @@ from .burst import add_burst_options, make_context
 from .contracts import Call, Picture, Task, encode
 from .history import Memory, Trace
 from .model import Chat
+from .program_config import add_program_options, configure_program, program_for
 from .runtime import run
 from .tools import DEFINITIONS, Tools
 
@@ -27,14 +28,36 @@ def demo_stream(request):
     if content.startswith("REVIEW "):
         review = json.loads(content.removeprefix("REVIEW "))
         done = review["trigger"] == "stop"
-        return demo_reply("review_burst", dict(
-            task_completed=done, should_continue=not done,
-            next_action_plan="" if done else "Check progress toward the destination.",
-            updated_memory_summary="Navigation goal submitted. Verify arrival.",
-            retained_frame_ids=[] if done else [review["latest"]["observation_id"]],
-        ), review["latest"]["observation_id"])
+        return demo_reply(
+            "review_burst",
+            dict(
+                task_completed=done,
+                should_continue=not done,
+                next_action_plan="" if done else "Check progress toward the destination.",
+                updated_memory_summary="Navigation goal submitted. Verify arrival.",
+                retained_frame_ids=[] if done else [review["latest"]["observation_id"]],
+            ),
+            review["latest"]["observation_id"],
+        )
     obs = json.loads(content.removeprefix("CURRENT "))
     frame = obs["observation_id"]
+    if any(t["function"]["name"] == "run_nav" for t in body["tools"]):
+        if frame != "sim-1":
+            return demo_reply("stop", {}, frame)
+        return demo_reply(
+            "run_nav",
+            dict(
+                source=frame,
+                steps=[
+                    {"watch": {"L": "left cue", "R": "right cue"}},
+                    {"go": [0.5, 0.98], "until": "event"},
+                    {"choose": {"L": [0.5, 0.90], "R": [0.55, 0.90]}},
+                    {"wait_until": "new view available"},
+                    {"look": True},
+                ],
+            ),
+            frame,
+        )
     pixel = dict(source=frame, view="front", u=0.5, v=0.90)
     if frame == "sim-1":
         name, args = "pixel_depth", pixel
@@ -72,11 +95,14 @@ def parse(argv=None):
     parser = argparse.ArgumentParser(prog="agentvln")
     cmd = parser.add_subparsers(dest="command", required=True)
     demo = cmd.add_parser("demo", help="Go2 simulator with offline streamed function calls")
-    demo.add_argument("--context", choices=["recent", "burst"], default="recent")
+    demo.add_argument("--context", choices=["recent", "event", "burst"])
+    demo.add_argument("--realtime", action="store_true", help="Use the simulator wall clock")
+    add_program_options(demo)
     demo.set_defaults(window=5)
     add_burst_options(demo)
     probe = cmd.add_parser("probe", help="Capture one Go2 RGB and BEV, no VLM or control socket")
     single = cmd.add_parser("run", help="Run one navigation task")
+    add_program_options(single)
     single.add_argument("instruction")
     single.add_argument("--reference", action="append", type=Path, default=[])
     single.add_argument("--backend", choices=["skydive", "go2"], default="skydive")
@@ -99,7 +125,7 @@ def parse(argv=None):
         )
     for sub in (single, bench):
         sub.add_argument("--memory", choices=["visual", "text", "last"], default="visual")
-        sub.add_argument("--context", choices=["full", "recent", "summary", "burst"], default="summary")
+        sub.add_argument("--context", choices=["full", "recent", "summary", "event", "burst"])
         add_burst_options(sub)
         sub.add_argument("--window", type=positive, default=5)
         sub.add_argument(
@@ -109,6 +135,8 @@ def parse(argv=None):
         sub.add_argument("--max-steps", type=positive, default=500)
         sub.add_argument("--timeout", type=positive, default=60, help="Seconds per VLM decision")
     args = parser.parse_args(argv)
+    if args.command != "probe":
+        configure_program(parser, args)
     if args.command == "run":
         if args.planner == "scan" and not (args.live and args.backend == "go2"):
             parser.error("--planner scan requires --backend go2 --live")
@@ -121,17 +149,19 @@ def parse(argv=None):
 
 
 async def episode(args, task, model, env, directory):
-    return await run(
-        task,
-        model,
-        Tools(env, args.disable),
-        Memory(args.memory),
-        make_context(args),
-        Trace(directory),
-        args.max_turns,
-        args.max_steps,
-        args.timeout,
-    )
+    async with program_for(args) as program:
+        return await run(
+            task,
+            model,
+            Tools(env, args.disable),
+            Memory(args.memory),
+            make_context(args),
+            Trace(directory),
+            args.max_turns,
+            args.max_steps,
+            args.timeout,
+            program=program,
+        )
 
 
 def select(args):
@@ -179,9 +209,14 @@ async def benchmark(args, model, cases):
 
 async def dispatch(args):
     if args.command == "demo":
+
+        async def scripted_judge(reference, current, condition):
+            return 0.0 if condition == "right cue" else 1.0
+
         task = Task("Move forward about 1.2 metres and stop after arrival.")
         async with (
-            SkyDive() as env,
+            SkyDive(args.realtime) as env,
+            program_for(args, scripted_judge) as program,
             httpx.AsyncClient(
                 base_url="http://offline/v1/", transport=httpx.MockTransport(demo_stream)
             ) as client,
@@ -194,6 +229,7 @@ async def dispatch(args):
                 make_context(args),
                 Trace(args.out),
                 max_turns=10,
+                program=program,
             )
             result["final_pose"] = (await env.observe()).pose
             return result

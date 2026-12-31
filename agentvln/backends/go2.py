@@ -7,9 +7,9 @@ import io
 import json
 import math
 import os
-from pathlib import Path
 import struct
 import time
+from pathlib import Path
 
 import httpx
 import numpy as np
@@ -210,6 +210,7 @@ class Trial:
 class Go2:
     def __init__(self, live=False, planner="mppi", continue_delay_s=0.05, calib_path=None):
         self.mode = "live" if live else "read-only"
+        self.supports_program = live and planner == "scan"
         self.planner = planner
         self.continue_delay_s = float(continue_delay_s)
         self.cam_x, self.cam_z, self.pitch_deg = load_d435_extrinsics(calib_path)
@@ -378,12 +379,15 @@ class Go2:
         else:
             cmd = {"forward": "forward", "left": "ccw", "right": "cw"}[call.args["action"]]
             fields = {}
+        return await self._dispatch(cmd, fields, obs.timestamp)
+
+    async def _dispatch(self, cmd, fields, stamp):
         if not self.trial:
             return Result.rejected("Read only")
         gate = await self.trial.send("ping")
         # SCAN binds pixels to capture-time 6-DoF pose in odom, so static goals tolerate VLM latency.
         max_age = 8.0 if (cmd == "nav" and self.planner == "scan") else (1.5 if cmd == "nav" else 0.6)
-        if not 0 <= time.monotonic() - obs.timestamp <= max_age:
+        if not 0 <= time.monotonic() - stamp <= max_age:
             return Result.rejected("Frame expired")
         if (
             gate["seq"] != self.seq
@@ -403,6 +407,33 @@ class Go2:
         return Result(
             dict(status="accepted", goal_xy=ack.get("goal"), replaced=bool(gate["action"]))
         )
+
+    async def bind_program(self, obs):
+        if self.planner != "scan" or not self.trial or obs is not self.obs:
+            return {"status": "rejected", "reason": "Need a current live SCAN frame"}
+        # Keep exactly one immutable source depth buffer even as the monitor reads new frames.
+        self._program_source = (obs, self.depth, self.k)
+        return {"status": "bound"}
+
+    async def bind_point(self, obs, u, v):
+        source, depth, k = self._program_source
+        if obs is not source:
+            return {"status": "rejected", "reason": "Wrong program frame"}
+        p = sample(depth, k, 0.30, dict(u=u, v=v), False,
+                   cam_x=self.cam_x, cam_z=self.cam_z, pitch_deg=self.pitch_deg)
+        if not p or p["forward"] <= 0 or not 0.35 <= math.hypot(p["forward"], p["left"]) <= 2.8:
+            return {"status": "rejected", "reason": "Invalid depth or target outside 0.35..2.8 m"}
+        goal = dict(frame=source.timestamp, forward=p["forward"], left=p["left"],
+                    up=p["up"], program=True)
+        return {"status": "ok", "goal": goal}
+
+    async def start_goal(self, goal):
+        return (await self._dispatch("nav", goal, goal["frame"])).data
+
+    def motion_status(self, obs):
+        if obs.motion.get("action") == "nav":
+            return "moving"
+        return "arrived" if obs.motion.get("reason") in ("已到达", "已到达目标") else "blocked"
 
     async def prepare_wait(self):
         # go2-v4 restarts its 500 ms rest on every halt, even when idle.

@@ -1,5 +1,19 @@
 # AgentVLN
 
+> **Agent 不仅可以提前决定未来应该执行什么动作，还可以提前决定未来什么时候需要再次思考。**
+>
+> 前者减少响应延迟，后者减少不必要的推理成本。
+
+**Event-Driven Nav-RUA** 的[导航程序模式](docs/program.md)允许模型在一次 `run_nav` 调用中安排等待、运动中断、条件分支与下一次 `look`。本地程序按需调用视觉判断器。启用程序时默认使用 `--context event`，仅回传实际执行记录和必要的图像，无需持续 FAST 或自动 Reflect。省略 `--program` 时运行原基线。响应与成本收益需在动态任务中验证。
+
+```bash
+python -m agentvln demo --program local
+python -m agentvln demo --program stream --realtime
+python -m unittest -v tests.test_program tests.test_event_program
+```
+
+两条演示命令均使用本地模拟器和脚本信号，不需要 OneJev、模型权重或 API 密钥。电梯穿越只在测试适配器上验证了上层流程及整机越界判定。接入 Isaac 时可参考[局部规划与执行器约定](docs/program.md#isaac)。
+
 一个面向室内导航的 Native Agent 基线。VLM 直接读取相机图像、位姿与工具回执，通过原生函数调用选择下一步。Go2-SkyDive 本地模拟器、Go2 真机控制桥和 Habitat-Sim 使用同一个 [决策循环](agentvln/runtime.py)。
 
 设计参考 [OpenXNav](https://arxiv.org/abs/2612.39195) §4 的观测绑定、运动与推理重叠、历史压缩，以及 [TERN](https://arxiv.org/abs/2612.18284) §3 和补充材料中的导航工具与评测协议。实现复用了 [Go2-SkyDive](https://github.com/JingrongZheng/Go2-SkyDive) 的代码。下文列出本项目的实现选择与论文差异。
@@ -33,7 +47,7 @@ python -m agentvln run '沿着前方通道前进约一米，然后停下。' --m
 python -m agentvln run '向前走到右侧空地后停下。' --realtime --context summary --window 4
 ```
 
-可重复传入 `--reference path/to/photo.jpg`。用户参考图与任务文本会保留在每一轮上下文中。每轮决策只接受一个完整工具调用。参数分片到齐且收到 `finish_reason=tool_calls` 后才执行。模型生成的普通文本和代码没有执行入口。未知工具、参数越界、错帧或选错相机时会返回拒绝原因，通信中断、超时或流格式错误会终止任务并请求停车。
+可重复传入 `--reference path/to/photo.jpg`。用户参考图与任务文本会保留在每一轮上下文中。每轮决策只接受一个完整工具调用。默认在参数分片到齐且收到 `finish_reason=tool_calls` 后执行。显式启用 `--program stream` 后，完整的程序前缀可以在生成结束前执行。模型生成的普通文本和代码没有执行入口。未知工具、参数越界、错帧或选错相机时会返回拒绝原因，通信中断、超时或流格式错误会终止任务并请求停车。
 
 ## 运行时与工具
 
@@ -91,7 +105,7 @@ python -m unittest tests.test_burst
 | [Memory](agentvln/history.py) | `--memory visual / text / last` | 完整视觉历史、仅文字历史并保留最新工具图、仅上一次完整交互 |
 | [Context](agentvln/history.py) | `--context recent / full / summary` | 最近 K 轮、全部记忆、后台压缩前缀并保留新交互 |
 
-run、bench 和飞书默认 `visual + summary`，K 由 `--window` 指定，默认 5。`summary` 在未压缩历史达到 2K 轮时冻结较早的完整交互，同一个 VLM 在后台生成摘要，保留最近 K 轮。摘要完成后按轮次边界切换，压缩期间新增的交互原样保留。未压缩历史达到 3K 轮时等待摘要完成。阈值按轮数计算，长路径的中间图可能使上下文提前超出模型容量。`last` 模式不会发起摘要请求。
+未开启程序时，run、bench 和飞书默认 `visual + summary`，K 由 `--window` 指定，默认 5。`summary` 在未压缩历史达到 2K 轮时冻结较早的完整交互，同一个 VLM 在后台生成摘要，保留最近 K 轮。摘要完成后按轮次边界切换，压缩期间新增的交互原样保留。未压缩历史达到 3K 轮时等待摘要完成。阈值按轮数计算，长路径的中间图可能使上下文提前超出模型容量。`last` 模式不会发起摘要请求。
 
 工具扩展使用 `Tools.register(schema, async_handler)`，处理函数接收 `Call` 和当前 `Observation`，返回 `Result`。按后端注册即可，无需改决策循环。示例见 [测试](tests/test_agent.py)。当前没有引入 Skill 层或模型供应商插件。
 

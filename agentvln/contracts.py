@@ -107,3 +107,23 @@ class Backend(Protocol):
     async def observe(self, four: bool = False) -> Observation: ...
     async def execute(self, call: Call, obs: Observation) -> Result: ...
     async def halt(self) -> None: ...
+
+
+class ProgramBackend(Backend, Protocol):
+    """Optional adapter. Anchors are opaque local objects never supplied by the model."""
+
+    async def bind_program(self, obs: Observation) -> dict:
+        """Freeze the source RGB-D geometry. Return status=bound or rejected."""
+        ...
+
+    async def bind_point(self, obs: Observation, u: float, v: float) -> dict:
+        """Resolve using the frozen frame, returning status=ok and goal or a rejection."""
+        ...
+
+    async def start_goal(self, goal: object) -> dict:
+        """Recheck and submit or replace a goal. Report accepted, arrived or rejected."""
+        ...
+
+    def motion_status(self, obs: Observation) -> str:
+        """Report moving, arrived or blocked for the last accepted goal."""
+        ...

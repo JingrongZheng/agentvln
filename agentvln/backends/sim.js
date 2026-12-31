@@ -5,7 +5,8 @@ const {preview} = require('../vendor/go2/core/rgbd');
 const sim = new Simulator();
 const state = sim.state;
 const realtime = process.argv.includes('--realtime');
-let now = 0, steps = 0, frame, serial = 0;
+let secondTurn = false;
+let now = 0, steps = 0, frame, serial = 0, sourceFrame;
 sim.frame(now);
 
 function tick(dt) {
@@ -13,6 +14,10 @@ function tick(dt) {
   sim.frame(now);
   if (sim.task) steps++;
   sim.step(now);
+  if (secondTurn && !sim.task) {
+    secondTurn = false;
+    if (state.message === '左转 90° · 已完成') sim.command('左转 90°', now);
+  }
 }
 if (realtime) {
   let last = performance.now();
@@ -52,13 +57,49 @@ function observe() {
           grid:Array.from(sim.latest.data), left:sim.latest.left, top:sim.latest.top};
 }
 
+function navigate(x,y) {
+  const active = state.navigation;
+  if (sim.task && !active) return {status:'rejected',reason:'Step in progress'};
+  const cmd = active ? '改目标:'+x+':'+y+':'+active.id : '导航:'+x+':'+y;
+  // The existing executor checks the live grid and reachability again at dispatch.
+  sim.command(cmd, now);
+  if (!state.navigation && state.message === '已到达') return {status:'arrived'};
+  if (state.navigation === active || !state.navigation)
+    return {status:'rejected',reason:state.message};
+  return {status:'accepted', goal_xy:[x,-y], replaced:!!active, id:state.navigation.id};
+}
+
 function handle({name, args}) {
   if (name === 'observe') return observe();
   if (name === 'halt') {
+    secondTurn = false;
     sim.command('停止', now);
     return {status:'halted'};
   }
   const reject = reason => ({status:'rejected', reason});
+  if (name === 'program_bind') {
+    if (args.source !== frame?.id || frame.navId !== state.navigation?.id ||
+        now-frame.time > (frame.navId == null ? 15000 : 1500)) return reject('Stale source');
+    const {data,left,top} = sim.latest;
+    sourceFrame = {frame, grid:{data:data.slice(),left,top}};
+    return {status:'bound'};
+  }
+  if (name === 'program_point') {
+    if (args.source !== sourceFrame?.frame.id) return reject('Unbound source');
+    const f = sourceFrame.frame;
+    const hit = preview(f,f.id,[args.u,args.v,args.u,args.v],f,sourceFrame.grid,f.time);
+    return hit.goal ? {status:'ok',goal:[hit.goal.x,hit.goal.y]} : reject(hit.reason);
+  }
+  if (name === 'program_turn') {
+    const d = args.degrees;
+    if (sim.task || ![-90,-15,15,90,180].includes(d)) return reject('Invalid turn');
+    const cmd = (d > 0 ? '左转 ' : '右转 ') + Math.min(90,Math.abs(d)) + '°';
+    sim.command(cmd, now);
+    if (!sim.task) return reject(state.message);
+    secondTurn = d === 180;
+    return {status:'accepted'};
+  }
+  if (name === 'program_go') return navigate(...args.goal);
   if (args.source !== frame?.id) return reject('Wrong source');
   if (name === 'step') {
     if (now-frame.time > 1500 || frame.navId !== state.navigation?.id) return reject('Stale step');
@@ -84,12 +125,7 @@ function handle({name, args}) {
   if (sim.task && !active) return reject('Step in progress');
   const hit = preview(frame, args.source, box, {...state,navId:active?.id}, sim.latest, now);
   if (!hit.goal) return reject(hit.reason);
-  const {x,y} = hit.goal;
-  const cmd = active ? '改目标:'+x+':'+y+':'+active.id : '导航:'+x+':'+y;
-  sim.command(cmd, now);
-  if (!state.navigation && state.message === '已到达') return {status:'arrived'};
-  if (state.navigation === active) return reject(state.message);
-  return {status:'accepted', goal_xy:[x,-y], replaced:!!active, id:state.navigation.id};
+  return navigate(hit.goal.x, hit.goal.y);
 }
 
 const lines = require('node:readline').createInterface({input:process.stdin});

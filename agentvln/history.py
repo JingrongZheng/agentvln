@@ -134,7 +134,9 @@ class Context:
                 turns = [t for t in turns if t.index > self.through]
             if not self.pending and (
                 len(turns) >= 2 * self.window
-                or (len(turns) > self.window and estimate_tokens(turns, visual) >= self.token_budget)
+                or (
+                    len(turns) > self.window and estimate_tokens(turns, visual) >= self.token_budget
+                )
             ):
                 prefix = tuple(turns[: -self.window])
                 self.started += 1
@@ -157,3 +159,39 @@ class Context:
             self.pending.cancel()
             await asyncio.gather(self.pending, return_exceptions=True)
             self.pending = None
+
+
+class EventContext(Context):
+    """Build the next decision from actual outcomes. No model-generated summaries."""
+
+    def __init__(self, window=5):
+        super().__init__(window=window)
+        self.mode = "event"
+
+    async def build(self, task, memory, current, model):
+        turns = memory.turns[-self.window :]
+        messages = [
+            {
+                "role": "system",
+                "content": PROMPT
+                + """
+Use run_nav to pre-plan as far as local observations can determine the next actions.
+Use a visible entrance region when the floor beyond is hidden and the tool supports it.
+Keep the program short. End it at the first unknown decision with look. Stop only at
+the requested destination. Look again if a required action is unavailable or uncertain.
+The history lists executed actions and outcomes only. Accepted is not arrived.
+Never target a historical frame. Use only actions listed in the current tool schema.""",
+            },
+            user("ORIGINAL TASK " + task.instruction, task.references),
+        ]
+        for t in turns:
+            record = dict(turn=t.index, pose=t.observation.pose, tool=t.call.name)
+            if t.call.name != "run_nav":
+                record["args"] = t.call.args
+            record["result"] = t.result.data
+            # Never replay unchosen branches, old front images or per-frame judge inputs.
+            include = t.call.name != "run_nav" or memory.mode != "text"
+            images = t.result.images if include and t is turns[-1] else ()
+            messages.append(user("HISTORY " + encode(record), images))
+        messages.append(user("CURRENT " + encode(current.metadata()), current.views))
+        return messages, [t.index for t in turns]

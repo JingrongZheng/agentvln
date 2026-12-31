@@ -1,4 +1,4 @@
-"""One OpenAI-compatible VLM interface. Never dispatch partial streamed arguments."""
+"""OpenAI-compatible VLM interface. Only an opted-in program may consume closed statements."""
 
 import json
 import math
@@ -45,7 +45,7 @@ class Chat:
     async def decide(self, messages: list, tools: list) -> Call:
         return await self.send(self.payload(messages, tools))
 
-    async def send(self, payload: bytes) -> Call:
+    async def send(self, payload: bytes, *, on_arguments=None) -> Call:
         start = time.monotonic()
         first = finish = None
         usage = {}
@@ -84,6 +84,8 @@ class Chat:
                     args += fn.get("arguments") or ""
                     if len(identifier) + len(name) + len(args) > 16384:
                         raise ValueError("Oversized call")
+                    if on_arguments is not None:
+                        on_arguments(name, args)
                 finish = choice.get("finish_reason")
         if finish != "tool_calls" or not identifier or not name:
             raise ValueError("Missing or incomplete native tool call")

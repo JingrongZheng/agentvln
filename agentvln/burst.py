@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from jsonschema import Draft202012Validator
 
 from .contracts import encode
-from .history import PROMPT, Context, interaction, user
+from .history import PROMPT, Context, EventContext, interaction, user
 from .tools import function
 
 FAST = (
@@ -140,6 +140,9 @@ class BurstContext(Context):
             self.trigger = name
         elif turn.result.data.get("status") == "rejected":
             self.trigger = "rejected"
+        elif name == "run_nav" and turn.result.data.get("reason") == "look":
+            # Explicit visual handoff stays in FAST unless the next payload exceeds budget.
+            return
         elif self._loop():
             self.trigger = "loop"
         elif len(self.segment) >= self.window:
@@ -233,6 +236,8 @@ def add_burst_options(parser):
 
 
 def make_context(args):
+    if args.context == "event":
+        return EventContext(args.window)
     if args.context != "burst":
         return Context(args.context, args.window)
     return BurstContext(

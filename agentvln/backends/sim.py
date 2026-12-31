@@ -34,6 +34,15 @@ class SkyDive:
         await self.proc.wait()
 
     async def _send(self, name, args=None):
+        # Drain exactly one response even when a program is cancelled mid-observation.
+        exchange = asyncio.create_task(self._exchange(name, args))
+        try:
+            return await asyncio.shield(exchange)
+        except asyncio.CancelledError:
+            await asyncio.gather(exchange, return_exceptions=True)
+            raise
+
+    async def _exchange(self, name, args):
         self.proc.stdin.write((encode(dict(name=name, args=args)) + "\n").encode())
         await self.proc.stdin.drain()
         line = await asyncio.wait_for(self.proc.stdout.readline(), 5)
@@ -73,3 +82,21 @@ class SkyDive:
 
     async def halt(self):
         await self._send("halt")
+
+    async def bind_program(self, obs):
+        return await self._send("program_bind", {"source": obs.id})
+
+    async def bind_point(self, obs, u, v):
+        return await self._send("program_point", dict(source=obs.id, u=u, v=v))
+
+    async def start_goal(self, goal):
+        return await self._send("program_go", {"goal": goal})
+
+    async def start_turn(self, degrees):
+        return await self._send("program_turn", dict(degrees=degrees))
+
+    def motion_status(self, obs):
+        if obs.motion.get("action"):
+            return "moving"
+        message = obs.motion.get("message", "")
+        return "arrived" if message == "已到达" or message.endswith(" · 已完成") else "blocked"
