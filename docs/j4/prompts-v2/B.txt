@@ -1,0 +1,1 @@
+Return exactly one top-level field named "watch", an object mapping your chosen keys to propositions. After confirmation you will get a new decision turn with evidence. Do not write motion instructions in this response.

@@ -1,0 +1,5 @@
+run,staff_side,t_program_s,ready_margin_s,t_jev_confirm_s,t_dispatch_s,post_confirm_s,t_inside_s,t_model_stop_s,t_still_s,collision,remote_calls,total_tokens,first_trip,success
+B-R,R,4.549,0.68,6.382,9.568,3.186,,15.886,,1,2,27470,0,0
+C-L,L,5.018,0.21,6.275,6.275,0.000,,,,0,1,13906,0,0
+B-L,L,3.736,1.49,6.710,10.068,3.358,,,,0,2,27471,0,0
+C-R,R,4.468,0.76,5.639,5.639,0.000,12.724,13.504,14.329,0,1,13936,1,1

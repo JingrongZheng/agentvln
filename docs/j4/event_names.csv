@@ -1,0 +1,29 @@
+event,description_zh
+start,任务和首帧同时可用
+actor_diverge,人物开始向一侧运动
+ref,固定参考视图方向首次可辨
+actor_enter,人物越过目标门槛
+door_clear,开度达到场景可通行要求
+cutoff,原定首个有效通行窗口结束
+door_reopen,回弹或重新开门，记录原因
+trip_end,首趟结束
+plan_request,首次上层请求
+plan_received,收到完整程序
+program,通过校验并实际注册监测
+monitor_frame,首个送入监测的当前帧
+trigger_frame,最终命中证据图的采集时刻
+jev_confirm,确认返回，记录分支及证据
+conflict,多项高分冲突
+look_request,触发后的上层请求
+look_reply,完成第二次决策
+dispatch,向 LightNav 下达导航指令
+first_waypoints,收到首条有效轨迹
+move,第一次主动运动
+first_side,确认选边，回填连续段起点
+correct_side,首次满足正确侧运动判定
+entry,首个机身部分进入任一门槛
+inside,整机位于正确轿厢内
+contact,实际接触，记录对象
+model_stop,LightNav 首次 STOP
+still,确认连续停稳且位于目标轿厢
+finish,本轮终止与原因
